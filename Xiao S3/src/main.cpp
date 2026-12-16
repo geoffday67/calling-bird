@@ -1,7 +1,8 @@
 // Calling bird: touch-triggered clip player.
 // Sleeps in deep sleep with the touch electrode on D0 as the wake source. A touch wakes it, it plays
-// /clip.wav from LittleFS, waits for the finger to lift, and goes back to sleep.
-// On power-on or reset it only measures the electrode's idle reading (keep clear of it) and sleeps.
+// /clip.wav from LittleFS, waits for the finger to lift, then stays awake and connectable over
+// Bluetooth for CONNECT_WINDOW_S before going back to sleep. On power-on or reset it measures the
+// electrode's idle reading (keep clear of it) instead of playing, then does the same.
 // It also wakes every RECAL_HOURS to re-measure the idle reading and re-arm the touch wake-up,
 // so slow drift (temperature, humidity, things placed near the bird) doesn't build up.
 //
@@ -21,21 +22,29 @@
 // (Earlier 2N7000 inverter version: AMP_ON_LEVEL 0, 100k gate pull-up to 3V3.)
 //
 // Clip: /clip.wav on LittleFS (the 'spiffs' partition), 16 kHz mono 16-bit PCM WAV. Anything else is
-// refused, and a touch then gives a fast LED flicker instead of sound. For now it is made by
-// tools/make_clips.py into data/clip.wav and uploaded with `pio run -t uploadfs`; later the Web
-// Bluetooth page will write it.
+// refused, and a touch then gives a fast LED flicker instead of sound. docs/index.html makes it from
+// an MP3 and sends it over Bluetooth (bluetooth.cpp). It can also be made by tools/make_clips.py into
+// data/clip.wav and uploaded with `pio run -t uploadfs`.
+//
+// Recovery: reset can't be pressed once the bird is closed, so every fault must end with the bird
+// connectable. A crash or failed ESP_ERROR_CHECK restarts the chip; a watchdog restarts it if loop()
+// hangs; a touch sensor that won't start is left off rather than stopping the boot; in awake mode it
+// also restarts every RECAL_HOURS when idle. bluetooth.cpp looks after the link itself.
 
 #include <Arduino.h>
 
 #include <LittleFS.h>
 
+#include "bluetooth.h"
 #include "driver/gpio.h"
 #include "driver/i2s_pdm.h"
 #include "driver/touch_sens.h"
+#include "esp_littlefs.h"
 #include "esp_sleep.h"
+#include "esp_task_wdt.h"
 
 #define LOG_SERIAL Serial0                      // UART0: TX on D6 (GPIO43), 115200 baud, for logging on battery
-constexpr gpio_num_t LED_PIN = GPIO_NUM_21;    // XIAO user LED, active low: lit while awake
+constexpr gpio_num_t LED_PIN = GPIO_NUM_21;    // XIAO user LED, active low: lit while busy
 constexpr gpio_num_t AUDIO_PIN = GPIO_NUM_2;   // XIAO D1
 constexpr gpio_num_t AMP_SD_PIN = GPIO_NUM_4;  // XIAO D3
 constexpr int AMP_ON_LEVEL = 1;                // 1: direct to SD; 0: via 2N7000 inverter
@@ -44,7 +53,7 @@ constexpr int TOUCH_CHANNEL = 1;               // XIAO D0 = GPIO1 = touch channe
 // awake against the measured idle reading. Touch adds ~+1,350 counts; noise is ~10 counts and the
 // idle reading has drifted ~50 counts between wakes. Was 600; 400 for more sensitivity. The release
 // check uses half of this, so the finger must also be further away before it goes back to sleep.
-constexpr uint32_t TOUCH_WAKE_THRESHOLD = 400;
+constexpr uint32_t TOUCH_WAKE_THRESHOLD = 200;
 // Charge/discharge cycles per measurement. Readings (and the touch delta) scale with this; 500 is
 // what Arduino used, so readings and the threshold above are unchanged. A measurement takes ~2 ms.
 constexpr uint32_t TOUCH_CHARGE_TIMES = 500;
@@ -59,19 +68,26 @@ constexpr uint32_t TOUCH_SLEEP_INTERVAL_MS = 200;  // was 100
 // RECAL_HOURS timer wakes it. 1 = normal.
 #define TOUCH_WAKE_ENABLED 1
 
-constexpr uint32_t RECAL_HOURS = 6;  // periodic recalibration wake-up; 0 = off
+// Periodic recalibration; 0 = off. Deep-sleep mode: a brief wake-up. Awake mode: a restart, which also
+// clears any fault that nothing else noticed.
+constexpr uint32_t RECAL_HOURS = 6;
 
-constexpr const char* CLIP_PATH = "/clip.wav";
+// Deep-sleep mode: how long to stay awake and connectable after a touch, power-on or restart. It stays
+// awake for as long as a page is connected. BLE uses far more current than sleep, so keep this short.
+constexpr uint32_t CONNECT_WINDOW_S = 30;
+
+constexpr uint32_t WATCHDOG_S = 30;  // restart if loop() is stuck for this long
+
 constexpr uint32_t CLIP_SAMPLE_RATE = 16000;  // the only format accepted: 16 kHz, mono, 16-bit PCM
 
 // 0 = stay awake and poll the touch electrode instead of using deep sleep. USB stays connected,
 // so uploads work without the BOOT/RESET buttons. Detection is in software against touchIdle.
-#define USE_DEEP_SLEEP 1
+#define USE_DEEP_SLEEP 0
 
 RTC_DATA_ATTR static uint32_t touchIdle = 0;  // idle reading, kept through deep sleep
 RTC_DATA_ATTR static uint32_t bootCount = 0;
 
-static void logf(const char* fmt, ...) {
+void logf(const char* fmt, ...) {
   char buf[128];
   va_list ap;
   va_start(ap, fmt);
@@ -109,12 +125,24 @@ static void writeSamples(const int16_t* p, size_t n) {
 
 static bool fsMounted = false;
 
-static bool mountFs() {
+// Set while mounting. Survives a restart (but not power-off), so if it's still set the mount crashed or
+// hung, and would do so again every time: format instead. The clip is lost but can be sent again.
+constexpr uint32_t MOUNTING = 0x4D4F554E;
+RTC_NOINIT_ATTR static uint32_t mountMarker;
+
+bool mountFs() {
   if (fsMounted) return true;
   uint32_t t0 = micros();
+  if (mountMarker == MOUNTING) {
+    logf("Last LittleFS mount didn't finish: formatting\n");
+    mountMarker = 0;
+    esp_littlefs_format("spiffs");  // not LittleFS.format(), which only works after begin()
+  }
+  mountMarker = MOUNTING;
   // formatOnFail: an unformatted partition (no uploadfs yet) gets an empty filesystem, ready for
   // a clip to be written later. A clip that won't mount is unreadable anyway.
   fsMounted = LittleFS.begin(true);
+  mountMarker = 0;
   logf("LittleFS mount %s in %lu us\n", fsMounted ? "OK" : "FAILED", (unsigned long)(micros() - t0));
   return fsMounted;
 }
@@ -124,16 +152,16 @@ static uint16_t le16(const uint8_t* b) { return b[0] | b[1] << 8; }
 
 // Opens the clip and checks its header. On success the file is positioned at the first sample and
 // dataBytes is the length of the sample data. Walks the chunks rather than assuming a 44-byte header.
-static bool openClip(File& f, uint32_t& dataBytes) {
+static bool openClip(const char* path, File& f, uint32_t& dataBytes) {
   if (!mountFs()) return false;
-  f = LittleFS.open(CLIP_PATH, "r");
+  f = LittleFS.open(path, "r");
   if (!f) {
-    logf("No %s\n", CLIP_PATH);
+    logf("No %s\n", path);
     return false;
   }
   uint8_t b[16];
   if (f.read(b, 12) != 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) {
-    logf("%s: not a WAV file\n", CLIP_PATH);
+    logf("%s: not a WAV file\n", path);
     f.close();
     return false;
   }
@@ -146,7 +174,7 @@ static bool openClip(File& f, uint32_t& dataBytes) {
       uint32_t rate = le32(b + 4);
       fmtOk = format == 1 && channels == 1 && bits == 16 && rate == CLIP_SAMPLE_RATE;
       if (!fmtOk) {
-        logf("%s: format %u, %u ch, %u bit, %lu Hz; need PCM, 1 ch, 16 bit, %lu Hz\n", CLIP_PATH,
+        logf("%s: format %u, %u ch, %u bit, %lu Hz; need PCM, 1 ch, 16 bit, %lu Hz\n", path,
              format, channels, bits, (unsigned long)rate, (unsigned long)CLIP_SAMPLE_RATE);
         break;
       }
@@ -159,10 +187,18 @@ static bool openClip(File& f, uint32_t& dataBytes) {
     }
     if (!f.seek(f.position() + len + (len & 1))) break;  // chunks are padded to even length
   }
-  if (fmtOk) logf("%s: no data chunk\n", CLIP_PATH);
-  else logf("%s: bad or missing fmt chunk\n", CLIP_PATH);
+  if (fmtOk) logf("%s: no data chunk\n", path);
+  else logf("%s: bad or missing fmt chunk\n", path);
   f.close();
   return false;
+}
+
+bool clipValid(const char* path) {
+  File f;
+  uint32_t dataBytes;
+  if (!openClip(path, f, dataBytes)) return false;
+  f.close();
+  return dataBytes > 0;
 }
 
 // Plays the clip from LittleFS. Returns false (without touching the amp) if there's no valid clip.
@@ -172,12 +208,13 @@ static bool playClip() {
 
   File f;
   uint32_t remaining;
-  if (!openClip(f, remaining)) return false;
+  if (!openClip(CLIP_PATH, f, remaining)) return false;
   logf("Playing %s: %lu samples\n", CLIP_PATH, (unsigned long)(remaining / 2));
 
   if (!tx) audioInit(CLIP_SAMPLE_RATE);
   gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);  // amp on
   while (remaining) {
+    feedLoopWDT();
     size_t want = min(remaining, uint32_t(sizeof(buf)));
     size_t got = f.read(reinterpret_cast<uint8_t*>(buf), want) & ~size_t(1);
     if (!got) break;
@@ -197,14 +234,25 @@ static touch_channel_handle_t touchChan = nullptr;
 // Static: the driver keeps a pointer to this for the deep-sleep configuration.
 static touch_sensor_sample_config_t touchSample = {};
 
+// Reads 0 if the touch sensor failed to start.
 static uint32_t touchReadValue() {
   uint32_t v = 0;
+  if (!touchChan) return v;
   touch_channel_read_data(touchChan, TOUCH_CHAN_DATA_TYPE_SMOOTH, &v);  // = raw: no smoothing set
   return v;
 }
 
+#define TRY(call)                                                  \
+  do {                                                             \
+    esp_err_t err = (call);                                        \
+    if (err != ESP_OK) {                                           \
+      logf("Touch: %s failed: %s\n", #call, esp_err_to_name(err)); \
+      return false;                                                \
+    }                                                              \
+  } while (0)
+
 // Sets up the touch channel and starts continuous scanning (a measurement every ~2 ms while awake).
-static void touchInit() {
+static bool touchSetup() {
   touchSample.charge_times = TOUCH_CHARGE_TIMES;
   touchSample.charge_volt_lim_h = TOUCH_VOLT_LIM_H_2V2;
   touchSample.charge_volt_lim_l = TOUCH_VOLT_LIM_L_0V5;
@@ -217,13 +265,13 @@ static void touchInit() {
   sensCfg.max_meas_time_us = 0;
   sensCfg.sample_cfg_num = 1;
   sensCfg.sample_cfg = &touchSample;
-  ESP_ERROR_CHECK(touch_sensor_new_controller(&sensCfg, &touchSens));
+  TRY(touch_sensor_new_controller(&sensCfg, &touchSens));
 
   touch_channel_config_t chanCfg = {};
   chanCfg.active_thresh[0] = TOUCH_WAKE_THRESHOLD;  // used for the wake if TOUCH_SLEEP_ALLOW_PD is 0
   chanCfg.charge_speed = TOUCH_CHARGE_SPEED_7;
   chanCfg.init_charge_volt = TOUCH_INIT_CHARGE_VOLT_DEFAULT;
-  ESP_ERROR_CHECK(touch_sensor_new_channel(touchSens, TOUCH_CHANNEL, &chanCfg, &touchChan));
+  TRY(touch_sensor_new_channel(touchSens, TOUCH_CHANNEL, &chanCfg, &touchChan));
 
   // Hardware filter, which decides the deep-sleep wake (awake detection is done in software).
   // The benchmark only updates while the reading is within 1/4 of the threshold of it (denoise 1).
@@ -236,15 +284,22 @@ static void touchInit() {
   filt.data.smooth_filter = TOUCH_SMOOTH_NO_FILTER;  // noise is ~10 counts against a 600 threshold
   filt.data.active_hysteresis = 2;
   filt.data.debounce_cnt = 1;  // raise if there are false wakes
-  ESP_ERROR_CHECK(touch_sensor_config_filter(touchSens, &filt));
+  TRY(touch_sensor_config_filter(touchSens, &filt));
 
-  ESP_ERROR_CHECK(touch_sensor_enable(touchSens));
-  ESP_ERROR_CHECK(touch_sensor_start_continuous_scanning(touchSens));
+  TRY(touch_sensor_enable(touchSens));
+  TRY(touch_sensor_start_continuous_scanning(touchSens));
   uint32_t t0 = millis();  // wait for the first measurement, which reads 0 until it completes
   while (touchReadValue() == 0 && millis() - t0 < 50) delay(1);
+  return true;
+}
+
+// On failure touch is left off, so the bird still starts and can be connected to.
+static void touchInit() {
+  if (!touchSetup()) touchChan = nullptr;
 }
 
 // Switches the touch sensor to its deep-sleep configuration: applied by ESP-IDF on entry to sleep.
+// If that fails, ESP_ERROR_CHECK restarts the chip: better than sleeping with no way to wake it.
 static void touchArmSleep() {
   ESP_ERROR_CHECK(touch_sensor_stop_continuous_scanning(touchSens));
   ESP_ERROR_CHECK(touch_sensor_disable(touchSens));
@@ -298,15 +353,17 @@ static bool waitForRelease() {
   uint32_t t0 = millis();
   while (touchReadValue() > touchIdle + TOUCH_WAKE_THRESHOLD / 2) {
     if (millis() - t0 > 10000) return false;
+    feedLoopWDT();
     delay(50);
   }
   return true;
 }
 
-// Re-measure the idle reading, unless the new value looks like a hand on the electrode.
+// Re-measure the idle reading. With a hand on the electrode this gives a high value, so loop() does it
+// again when the reading drops well below it.
 static void recalibrate() {
-  uint32_t idle = measureTouchIdle();
-  if (touchIdle == 0 || idle < touchIdle + TOUCH_WAKE_THRESHOLD) touchIdle = idle;
+  touchIdle = measureTouchIdle();
+  logf("Recalibrated, touch idle %lu\n", (unsigned long)touchIdle);
 }
 
 static void sleepForever() {
@@ -348,56 +405,91 @@ static void onTouch() {
   }
 }
 
+static void watchdogStart() {
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = WATCHDOG_S * 1000;
+  cfg.idle_core_mask = 1 << 0;  // as the Arduino core sets it
+  cfg.trigger_panic = true;     // restart rather than just log
+  esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+  if (err != ESP_OK) logf("Watchdog: %s\n", esp_err_to_name(err));
+  enableLoopWDT();
+}
+
+// Power-on, reset or restart. Bluetooth first, so that it's up whatever happens with the touch sensor,
+// and so that the idle reading is taken with the radio running.
+static void coldStart() {
+  delay(1000);  // time for a serial monitor to attach
+  bleStart();
+  touchInit();
+  touchIdle = measureTouchIdle();
+}
+
 void setup() {
   gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);  // amp off; set before enabling the output: no glitch
   gpio_set_direction(AMP_SD_PIN, GPIO_MODE_OUTPUT);
-  gpio_set_level(LED_PIN, 0);  // LED on while awake
+  gpio_set_level(LED_PIN, 0);  // LED on while starting
   gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
 
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);  // never block on serial output when no USB host is reading
   LOG_SERIAL.begin(115200);
-  touchInit();
+  watchdogStart();
 
 #if USE_DEEP_SLEEP
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-  const char *why;
-  if (cause == ESP_SLEEP_WAKEUP_TOUCHPAD) {
-    why = "Touch wake";
-    onTouch();
-  } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
-    why = "Recalibration wake";
+  logf("Boot %lu, wake cause %d, reset reason %d\n", (unsigned long)++bootCount, int(cause),
+       int(esp_reset_reason()));
+  if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+    touchInit();
     recalibrate();
+    sleepForever();
+  } else if (cause == ESP_SLEEP_WAKEUP_TOUCHPAD) {
+    touchInit();
+    onTouch();   // before Bluetooth, which takes a while to start
+    bleStart();
   } else {
-    why = "Power-on/reset";
-    delay(1000);  // time for a serial monitor to attach
-    touchIdle = measureTouchIdle();
+    coldStart();
   }
-  logf("Boot %lu: %s, touch idle %lu\n", (unsigned long)++bootCount, why, (unsigned long)touchIdle);
-  sleepForever();
 #else
-  delay(1000);  // time for a serial monitor to attach
-  touchIdle = measureTouchIdle();
-  logf("Awake mode, touch idle %lu, threshold +%lu\n", (unsigned long)touchIdle,
+  logf("Reset reason %d\n", int(esp_reset_reason()));
+  coldStart();
+#endif
+  logf("Ready, touch idle %lu, threshold +%lu\n", (unsigned long)touchIdle,
        (unsigned long)TOUCH_WAKE_THRESHOLD);
   gpio_set_level(LED_PIN, 1);  // LED off while waiting for a touch
-#endif
 }
 
 void loop() {
-#if !USE_DEEP_SLEEP
+  static uint32_t lastUse = millis();  // last touch or Bluetooth connection
+
+  bleTask();
+  if (bleConnected()) lastUse = millis();
+  if (bleBusy()) {  // ignore touches while a clip is arriving
+    delay(1);
+    return;
+  }
+
   uint32_t raw = touchReadValue();
   if (raw > touchIdle + TOUCH_WAKE_THRESHOLD) {
     logf("Touch: %lu (idle %lu)\n", (unsigned long)raw, (unsigned long)touchIdle);
     onTouch();
     gpio_set_level(LED_PIN, 1);  // LED off
+    lastUse = millis();
+  } else if (raw + TOUCH_WAKE_THRESHOLD / 2 < touchIdle) {
+    recalibrate();  // the idle reading was taken with a hand on the bird
   }
-  static uint32_t lastRecal = millis();
-  if (RECAL_HOURS && millis() - lastRecal > RECAL_HOURS * 3600000UL) {
-    recalibrate();
-    lastRecal = millis();
-    logf("Recalibrated, touch idle %lu\n", (unsigned long)touchIdle);
+
+#if USE_DEEP_SLEEP
+  if (millis() - lastUse > CONNECT_WINDOW_S * 1000) {
+    bleStop();
+    sleepForever();
   }
-  delay(50);
+#else
+  if (RECAL_HOURS && millis() > RECAL_HOURS * 3600000UL && millis() - lastUse > 60000) {
+    logf("Periodic restart\n");
+    LOG_SERIAL.flush();
+    ESP.restart();
+  }
 #endif
+  delay(50);
 }

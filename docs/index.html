@@ -6,61 +6,319 @@
   <title>Calling bird</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
-    button { font: inherit; padding: 0.6rem 1.2rem; }
+    section { margin: 1.5rem 0; }
+    button, input { font: inherit; }
+    button { padding: 0.6rem 1.2rem; }
+    progress { display: block; width: 100%; margin: 1rem 0; }
+    p { margin: 0.5rem 0; }
   </style>
 </head>
 <body>
   <h1>Calling bird</h1>
-  <button id="connect">Connect</button>
-  <p id="status" role="status">Not connected.</p>
+
+  <section>
+    <button id="connect">Connect</button>
+    <p id="link" role="status">Not connected.</p>
+  </section>
+
+  <section>
+    <label for="file">Sound for the bird (an MP3, for example)</label>
+    <p><input id="file" type="file" accept="audio/*"></p>
+    <p id="clip" role="status"></p>
+  </section>
+
+  <section>
+    <button id="send" disabled>Send to bird</button>
+    <progress id="progress" max="1" value="0" hidden></progress>
+    <p id="result" role="status"></p>
+  </section>
 
   <script>
-    // Must match BLE_SERVICE_UUID and BLE_BUILD_UUID in Xiao S3/src/main.cpp.
-    const SERVICE_UUID = '0dd0f64f-a1b7-4851-bfb7-364003accf57';
-    const BUILD_UUID = '0dd0f640-a1b7-4851-bfb7-364003accf57';
+    // ---- Sound processing: the same as 'dip480' in tools/make_clips.py, for the 28 mm speaker ----
 
-    const button = document.getElementById('connect');
-    const statusText = document.getElementById('status');
-    let device = null;
+    const RATE = 16000;  // the bird plays 16 kHz mono 16-bit WAV files
+    const TUNING = {
+      highpass: { freq: 300, q: 0.707 },
+      dip: { freq: 480, q: 1.4055, gainDb: -8 },  // Q 1.4055 = 1 octave wide
+      ceilingDb: -3,  // highest peak in the result
+      driveDb: 6,     // how far the loudest peak is pushed into the limiter
+      attack: 80,     // samples: 5 ms
+      release: 800,   // samples: 50 ms
+    };
 
-    function showDisconnected(message) {
-      statusText.textContent = message;
-      button.textContent = 'Connect';
-      button.disabled = false;
+    const fromDb = (db) => 10 ** (db / 20);
+
+    // Filter coefficients from the RBJ Audio EQ Cookbook.
+    function highpass({ freq, q }) {
+      const w = 2 * Math.PI * freq / RATE, cos = Math.cos(w), alpha = Math.sin(w) / (2 * q);
+      return { b: [(1 + cos) / 2, -(1 + cos), (1 + cos) / 2], a: [1 + alpha, -2 * cos, 1 - alpha] };
     }
 
-    async function connect() {
-      button.disabled = true;
+    function peaking({ freq, q, gainDb }) {
+      const w = 2 * Math.PI * freq / RATE, cos = Math.cos(w), alpha = Math.sin(w) / (2 * q);
+      const A = 10 ** (gainDb / 40);
+      return { b: [1 + alpha * A, -2 * cos, 1 - alpha * A], a: [1 + alpha / A, -2 * cos, 1 - alpha / A] };
+    }
+
+    function filter(x, { b, a }) {
+      const y = new Float64Array(x.length);
+      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+      for (let n = 0; n < x.length; n++) {
+        y[n] = (b[0] * x[n] + b[1] * x1 + b[2] * x2 - a[1] * y1 - a[2] * y2) / a[0];
+        x2 = x1; x1 = x[n];
+        y2 = y1; y1 = y[n];
+      }
+      return y;
+    }
+
+    const peak = (x) => x.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
+
+    // Peak limiter that looks ahead, so the gain is already down when a peak arrives.
+    function limit(x, gain, ceiling, attack, release) {
+      const need = x.map((v) => Math.min(1, ceiling / Math.max(Math.abs(v * gain), 1e-9)));
+      const y = new Float64Array(x.length);
+      const keep = Math.exp(-1 / release);
+      const recent = new Float64Array(attack).fill(1);  // the last `attack` values of s
+      let s = 1;
+      for (let n = 0; n < x.length; n++) {
+        let min = 1;
+        for (let k = n; k < Math.min(n + attack, x.length); k++) min = Math.min(min, need[k]);
+        s = Math.min(min, 1 - (1 - s) * keep);
+        recent[n % attack] = s;
+        let sum = 0;
+        for (let k = 0; k < attack; k++) sum += recent[k];
+        y[n] = x[n] * gain * sum / attack;
+      }
+      return y;
+    }
+
+    function processSound(x) {
+      const y = filter(filter(x, highpass(TUNING.highpass)), peaking(TUNING.dip));
+      const loudest = peak(y);
+      if (loudest < 1e-4) throw new Error('This file is silent.');
+      const ceiling = fromDb(TUNING.ceilingDb);
+      return limit(y, ceiling / loudest * fromDb(TUNING.driveDb), ceiling, TUNING.attack, TUNING.release);
+    }
+
+    function makeWav(x) {
+      const bytes = new Uint8Array(44 + 2 * x.length);
+      const view = new DataView(bytes.buffer);
+      const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+      text(0, 'RIFF'); view.setUint32(4, bytes.length - 8, true); text(8, 'WAVE');
+      text(12, 'fmt '); view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); view.setUint16(22, 1, true);  // PCM, mono
+      view.setUint32(24, RATE, true); view.setUint32(28, 2 * RATE, true);
+      view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+      text(36, 'data'); view.setUint32(40, 2 * x.length, true);
+      x.forEach((v, i) => view.setInt16(44 + 2 * i, Math.max(-32768, Math.min(32767, Math.round(v * 32768))), true));
+      return bytes;
+    }
+
+    async function makeClip(file) {
+      // Decoding with a 16 kHz context also resamples to 16 kHz.
+      const context = new OfflineAudioContext(1, 1, RATE);
+      let audio;
       try {
-        statusText.textContent = 'Choose the bird in the browser\'s list.';
-        // Only devices advertising the bird's service are listed. Must be called from a click.
-        const chosen = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
-        if (chosen !== device) {  // the browser returns the same object if the bird is chosen again
-          device = chosen;
-          device.addEventListener('gattserverdisconnected', () => showDisconnected('Disconnected.'));
-        }
-        statusText.textContent = 'Connecting…';
-        const server = await device.gatt.connect();
-        const service = await server.getPrimaryService(SERVICE_UUID);
-        const build = await (await service.getCharacteristic(BUILD_UUID)).readValue();
-        statusText.textContent = `Connected to ${device.name}. Firmware built ${new TextDecoder().decode(build)}.`;
-        button.textContent = 'Disconnect';
-        button.disabled = false;
-      } catch (error) {
-        if (device?.gatt.connected) device.gatt.disconnect();
-        showDisconnected(error.name === 'NotFoundError' ? 'No bird chosen.' : `Failed: ${error.message}`);
+        audio = await context.decodeAudioData(await file.arrayBuffer());
+      } catch {
+        throw new Error('This file can\'t be read as sound.');
+      }
+      const mono = new Float64Array(audio.length);
+      for (let c = 0; c < audio.numberOfChannels; c++) {
+        audio.getChannelData(c).forEach((v, i) => { mono[i] += v / audio.numberOfChannels; });
+      }
+      return makeWav(processSound(mono));
+    }
+
+    // ---- Bluetooth: UUIDs, message types and START layout must match Xiao S3/src/bluetooth.cpp ----
+
+    const SERVICE_UUID = '0dd0f64f-a1b7-4851-bfb7-364003accf57';
+    const BUILD_UUID = '0dd0f640-a1b7-4851-bfb7-364003accf57';
+    const CONTROL_UUID = '0dd0f641-a1b7-4851-bfb7-364003accf57';
+    const DATA_UUID = '0dd0f642-a1b7-4851-bfb7-364003accf57';
+    const STATUS_UUID = '0dd0f643-a1b7-4851-bfb7-364003accf57';
+    const CMD_START = 1;
+    const MSG_READY = 0, MSG_PROGRESS = 1, MSG_DONE = 2, MSG_ERROR = 3;
+    const LINK_LOST = 'Not sent: the bird disconnected. Connect and try again.';
+
+    let device = null;
+    let bird = null;      // { control, data } while connected and ready to use
+    let transfer = null;  // the transfer in progress: what the bird has reported
+
+    function crc32(bytes) {
+      let crc = ~0;
+      for (const byte of bytes) {
+        crc ^= byte;
+        for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (crc & 1 ? 0xEDB88320 : 0);
+      }
+      return ~crc >>> 0;
+    }
+
+    function onStatus(event) {
+      if (!transfer) return;
+      const msg = event.target.value;
+      switch (msg.getUint8(0)) {
+        case MSG_READY:
+          transfer.chunk = msg.getUint16(1, true);
+          transfer.window = msg.getUint16(3, true);
+          break;
+        case MSG_PROGRESS:
+          transfer.stored = msg.getUint32(1, true);
+          break;
+        case MSG_DONE:
+          transfer.done = true;
+          break;
+        case MSG_ERROR:
+          transfer.error = 'Not sent: ' + new TextDecoder().decode(new Uint8Array(msg.buffer, msg.byteOffset + 1, msg.byteLength - 1));
+          break;
+      }
+      transfer.wake();
+    }
+
+    // Waits until check() is true, looking again at each message from the bird.
+    async function until(t, check, seconds) {
+      const end = performance.now() + seconds * 1000;
+      for (;;) {
+        if (t.error) throw new Error(t.error);
+        if (check()) return;
+        const left = end - performance.now();
+        if (left <= 0) throw new Error('Not sent: the bird stopped answering. Try again.');
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, left);
+          t.wake = () => { clearTimeout(timer); resolve(); };
+        });
       }
     }
 
-    // navigator.bluetooth only exists in browsers with Web Bluetooth, on https:// or localhost pages.
-    if (navigator.bluetooth) {
-      button.addEventListener('click', () => {
+    async function sendClip(bytes, onProgress) {
+      const t = transfer = { chunk: 0, window: 0, stored: 0, done: false, error: null, wake() {} };
+      try {
+        const start = new DataView(new ArrayBuffer(9));
+        start.setUint8(0, CMD_START);
+        start.setUint32(1, bytes.length, true);
+        start.setUint32(5, crc32(bytes), true);
+        await bird.control.writeValueWithResponse(start);
+        await until(t, () => t.chunk > 0, 45);  // long, because the bird may be playing its clip
+
+        for (let at = 0; at < bytes.length;) {
+          const chunk = bytes.subarray(at, at + t.chunk);
+          await until(t, () => at + chunk.length - t.stored <= t.window, 15);
+          await bird.data.writeValueWithoutResponse(chunk);
+          at += chunk.length;
+          onProgress(t.stored / bytes.length);
+        }
+        await until(t, () => t.done, 30);
+        onProgress(1);
+      } catch (error) {
+        if (t.error) throw new Error(t.error);  // the bird's own reason is more use than a failed write
+        throw device.gatt.connected ? error : new Error(LINK_LOST);
+      } finally {
+        transfer = null;
+      }
+    }
+
+    // ---- Page ----
+
+    const $ = (id) => document.getElementById(id);
+    let clip = null;  // the processed WAV file, ready to send
+    let connecting = false;
+
+    function updateButtons() {
+      $('connect').textContent = bird ? 'Disconnect' : 'Connect';
+      $('connect').disabled = !navigator.bluetooth || connecting || !!transfer;
+      $('file').disabled = !!transfer;
+      $('send').disabled = !bird || !clip || !!transfer;
+    }
+
+    function onDisconnected() {
+      if (!bird) return;  // still connecting: connect() reports it
+      bird = null;
+      $('link').textContent = 'Disconnected.';
+      if (transfer) {
+        transfer.error = LINK_LOST;
+        transfer.wake();
+      }
+      updateButtons();
+    }
+
+    async function connect() {
+      connecting = true;
+      updateButtons();
+      let chosen = null;
+      try {
+        $('link').textContent = 'Choose the bird in the browser\'s list.';
+        // Only devices advertising the bird's service are listed. Must be called from a click.
+        chosen = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+        if (chosen !== device) {  // the browser returns the same object if the bird is chosen again
+          device = chosen;
+          device.addEventListener('gattserverdisconnected', onDisconnected);
+        }
+        $('link').textContent = 'Connecting…';
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        const build = await (await service.getCharacteristic(BUILD_UUID)).readValue();
+        const control = await service.getCharacteristic(CONTROL_UUID);
+        const data = await service.getCharacteristic(DATA_UUID);
+        const status = await service.getCharacteristic(STATUS_UUID);
+        status.addEventListener('characteristicvaluechanged', onStatus);
+        await status.startNotifications();
+        bird = { control, data, status };  // keeping status keeps its listener alive
+        $('link').textContent = `Connected to ${device.name}. Firmware built ${new TextDecoder().decode(build)}.`;
+      } catch (error) {
         if (device?.gatt.connected) device.gatt.disconnect();
-        else connect();
-      });
-    } else {
-      button.disabled = true;
-      statusText.textContent = 'Web Bluetooth is not available here. Use Chrome or Edge on a Mac, Windows PC or Android phone.';
+        $('link').textContent = !chosen && error.name === 'NotFoundError' ? 'No bird chosen.' : `Failed: ${error.message}`;
+      }
+      connecting = false;
+      updateButtons();
+    }
+
+    $('connect').addEventListener('click', () => {
+      if (bird) device.gatt.disconnect();
+      else connect();
+    });
+
+    $('file').addEventListener('change', async () => {
+      const file = $('file').files[0];
+      clip = null;
+      $('result').textContent = '';
+      $('progress').hidden = true;
+      updateButtons();
+      if (!file) { $('clip').textContent = ''; return; }
+      $('clip').textContent = 'Processing…';
+      try {
+        const made = await makeClip(file);
+        if (file !== $('file').files[0]) return;  // another file was chosen meanwhile
+        clip = made;
+        $('clip').textContent = `Ready to send: ${((clip.length - 44) / 2 / RATE).toFixed(1)} seconds, ${(clip.length / 1000).toFixed(0)} kB.`;
+      } catch (error) {
+        if (file !== $('file').files[0]) return;
+        $('clip').textContent = error.message;
+      }
+      updateButtons();
+    });
+
+    $('send').addEventListener('click', async () => {
+      const started = performance.now();
+      $('progress').value = 0;
+      $('progress').hidden = false;
+      $('result').textContent = 'Sending…';
+      const sending = sendClip(clip, (fraction) => { $('progress').value = fraction; });
+      updateButtons();
+      try {
+        await sending;
+        const seconds = (performance.now() - started) / 1000;
+        $('result').textContent = `Sent in ${seconds.toFixed(1)} seconds (${(clip.length / 1000 / seconds).toFixed(0)} kB/s). Touch the bird to hear it.`;
+      } catch (error) {
+        $('progress').hidden = true;
+        $('result').textContent = error.message;
+      }
+      updateButtons();
+    });
+
+    // navigator.bluetooth only exists in browsers with Web Bluetooth, on https:// or localhost pages.
+    if (!navigator.bluetooth) {
+      updateButtons();
+      $('link').textContent = 'Web Bluetooth is not available here. Use Chrome or Edge on a Mac, Windows PC or Android phone.';
     }
   </script>
 </body>

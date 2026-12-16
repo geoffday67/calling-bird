@@ -6,7 +6,6 @@ Usage: python3 tools/make_clips.py Voice/lizzie.mp3                   data/clip.
        python3 tools/make_clips.py Voice/lizzie.mp3 --compare        data/clip.wav = all variants in
                      turn, each announced by beeps (1 beep = first in VARIANTS, 2 = second, ...)
 Needs ffmpeg on PATH. Output: 16 kHz mono 16-bit PCM WAV (canonical 44-byte header).
-Every variant also gets a Voice/<name>.wav copy for listening on the Mac.
 
 Each variant is (label, ffmpeg filter chain, normalise peak to -0.1 dBFS afterwards?).
 """
@@ -18,7 +17,6 @@ ap.add_argument('--use', metavar='LABEL', help='variant to write to data/clip.wa
 ap.add_argument('--compare', action='store_true', help='write all variants, with beeps, to data/clip.wav')
 args = ap.parse_args()
 SRC = args.src
-STEM = os.path.splitext(os.path.basename(SRC))[0]
 RATE = 16000
 CEIL = 0.989   # -0.1 dBFS
 
@@ -57,10 +55,10 @@ def speaker_tuned(hp):
             'alimiter=limit=0.7:attack=0.5:release=20:level=disabled')
 
 VARIANTS = [
-    ('plain_lim6', loud(6), False),   # 1. CHOSEN (Nokia speaker): unfiltered, +6 dB into limiter
-    ('plain_lim6_m6dB', loud(6) + ',volume=-6dB', False),  # 2. the same, 6 dB quieter
-    ('dip480', tuned(DIP480, 6, -3), False),  # 3. 480 Hz cut, peaks at -3 dBFS
-    ('hp500', tuned(HP500, 6, -3), False),    # 4. 500 Hz high-pass, peaks at -3 dBFS
+    ('dip480', tuned(DIP480, 6, -3), False),  # CHOSEN (28 mm speaker): 480 Hz cut, peaks at -3 dBFS
+    ('plain_lim6', loud(6), False),   # chosen for the Nokia speaker: unfiltered, +6 dB into limiter
+    ('plain_lim6_m6dB', loud(6) + ',volume=-6dB', False),  # the same, 6 dB quieter
+    ('hp500', tuned(HP500, 6, -3), False),    # 500 Hz high-pass, peaks at -3 dBFS
     # ('plain_lim9', loud(9), False), # unfiltered, +9 dB into limiter (slightly worse by ear)
     # ('plain_norm', 'anull', True),  # unfiltered, gain only
     # ('hp600', speaker_tuned(600), True),
@@ -108,7 +106,6 @@ os.makedirs(data_dir, exist_ok=True)
 sequence = array.array('h')
 for i, (label, af, norm) in enumerate(VARIANTS):
     a, vr, pk = process(af, norm)
-    write_wav(os.path.join(ROOT, 'Voice', f'{STEM}_16mm_{label}.wav'), a)
     sequence += announce(i + 1) + a
     to_clip = label == use and not args.compare
     if to_clip:
