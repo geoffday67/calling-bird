@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calling bird</title>
+</head>
+<body>
+  <h1>Hello world</h1>
+  <p id="bluetooth"></p>
+
+  <script>
+    // navigator.bluetooth only exists in browsers with Web Bluetooth, on https:// or localhost pages.
+    document.getElementById('bluetooth').textContent =
+      navigator.bluetooth ? 'Web Bluetooth is available.' : 'Web Bluetooth is not available here.';
+  </script>
+</body>
+</html>
