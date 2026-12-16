@@ -5,16 +5,67 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Calling bird</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
-    section { margin: 1.5rem 0; }
-    button, input { font: inherit; }
-    button { padding: 0.6rem 1.2rem; }
-    progress { display: block; width: 100%; margin: 1rem 0; }
-    p { margin: 0.5rem 0; }
+    /* Colours from a blue tit: blue cap, yellow breast, pale sky behind. */
+    :root {
+      color-scheme: light dark;
+      --sky: #e6f0f7; --ink: #17324a; --muted: #4c6579; --line: #a9c1d2;
+      --blue: #1f5f99; --on-blue: #ffffff; --yellow: #f3c62f;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sky: #12263a; --ink: #e8f1f8; --muted: #a9bfd0; --line: #3c5a74;
+        --blue: #7db8ea; --on-blue: #0d2033;
+      }
+    }
+    body {
+      font: 1.0625rem/1.5 system-ui, sans-serif; color: var(--ink); background: var(--sky);
+      max-width: 30rem; margin: 0 auto; padding: 2rem 1.25rem 3rem;
+    }
+    /* The bird stands on the line under the heading, and is grey until it's connected. */
+    header { display: flex; align-items: flex-end; justify-content: space-between; border-bottom: 3px solid var(--ink); }
+    h1 { font: 400 2.25rem/1.1 'Arial Rounded MT Bold', 'Nunito', system-ui, sans-serif; margin: 0 0 0.75rem; }
+    header svg { width: 6.5rem; flex: none; display: block; margin-bottom: -1px; filter: grayscale(1) opacity(0.45); transition: filter 0.4s; }
+    .connected header svg { filter: none; }
+    section { margin: 2rem 0; }
+    p { margin: 0.6rem 0 0; }
+    p[role=status] { color: var(--muted); overflow-wrap: anywhere; }
+    label { font-weight: 600; }
+    button, input, ::file-selector-button { font: inherit; }
+    button, ::file-selector-button {
+      padding: 0.6rem 1.25rem; border: 2px solid var(--blue); border-radius: 2rem; cursor: pointer;
+      color: var(--blue); background: transparent;
+    }
+    ::file-selector-button { margin-right: 0.9rem; }
+    input[type=file] { max-width: 100%; color: var(--muted); }
+    #send, body:not(.connected) #connect { color: var(--on-blue); background: var(--blue); font-weight: 600; }
+    button:hover:enabled, input:enabled::file-selector-button:hover { box-shadow: 0 0 0 3px var(--line); }
+    :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 2rem; }
+    button:disabled, input:disabled::file-selector-button { opacity: 0.45; cursor: not-allowed; }
+    progress {
+      appearance: none; display: block; width: 100%; height: 0.75rem; margin: 1.25rem 0 0;
+      border: 0; border-radius: 1rem; overflow: hidden; background: var(--line);
+    }
+    progress[hidden] { display: none; }
+    progress::-webkit-progress-bar { background: var(--line); }
+    progress::-webkit-progress-value { background: var(--yellow); }
+    @media (prefers-reduced-motion: reduce) { header svg { transition: none; } }
   </style>
 </head>
 <body>
-  <h1>Calling bird</h1>
+  <header>
+    <h1>Calling bird</h1>
+    <svg viewBox="0 0 130 100" aria-hidden="true">
+      <path d="M46 62 L4 78 L10 88 L52 78 Z" fill="#1f5f99"/>
+      <path d="M62 84 V100 M76 84 V100" stroke="#5b6b78" stroke-width="3"/>
+      <ellipse cx="68" cy="60" rx="33" ry="28" fill="#f3c62f"/>
+      <path d="M38 50 Q58 36 78 58 Q62 78 34 66 Z" fill="#4d87b8"/>
+      <circle cx="92" cy="34" r="20" fill="#fff"/>
+      <path d="M73 28 A20 20 0 0 1 111 28 Q92 18 73 28 Z" fill="#1f5f99"/>
+      <path d="M72.5 36 L111.5 32" stroke="#17324a" stroke-width="4"/>
+      <circle cx="98" cy="33" r="4" fill="#17324a"/>
+      <path d="M111 31 L124 27 L112 35 Z M111 37 L122 42 L109 42 Z" fill="#33424e"/>
+    </svg>
+  </header>
 
   <section>
     <button id="connect">Connect</button>
@@ -224,6 +275,7 @@
     let connecting = false;
 
     function updateButtons() {
+      document.body.classList.toggle('connected', !!bird);
       $('connect').textContent = bird ? 'Disconnect' : 'Connect';
       $('connect').disabled = !navigator.bluetooth || connecting || !!transfer;
       $('file').disabled = !!transfer;
