@@ -59,9 +59,11 @@ struct StartRequest {
   uint32_t crc;
 };
 
-static volatile bool running = false;  // BLE started and not being shut down
+static bool initialized = false;       // stack and GATT server set up
+static volatile bool running = false;  // advertising or connected: between bleStart() and bleStop()
 static volatile bool linkUp = false;
 static volatile bool overflow = false;
+static bool clipReceived = false;  // a clip was saved; read and cleared by bleClipReceived()
 static volatile uint32_t lastActivity = 0;  // connection made or clip data stored
 static uint32_t lastReachable = 0;
 
@@ -194,6 +196,7 @@ static void finishTransfer() {
   receiving = false;
   uint8_t msg[] = {MSG_DONE};
   notify(msg, sizeof(msg));
+  clipReceived = true;
   logf("Clip received: %lu bytes\n", (unsigned long)stored);
 }
 
@@ -226,6 +229,7 @@ static void restart(const char* why) {
 }
 
 static void superviseLink() {
+  if (!running) return;
   static uint32_t lastCheck = 0;
   uint32_t now = millis();
   if (now - lastCheck < 1000) return;
@@ -254,30 +258,34 @@ void bleStart() {
   static ControlCallbacks controlCallbacks;
   static DataCallbacks dataCallbacks;
 
+  if (running) return;
   lastReachable = millis();
-  startQueue = xQueueCreate(1, sizeof(StartRequest));
-  rxBuffer = xStreamBufferCreate(RX_BUFFER_BYTES, 1);
-  if (!startQueue || !rxBuffer || !BLEDevice::init(BLE_NAME)) {
-    logf("BLE init FAILED\n");  // superviseLink() restarts the bird if it stays awake
-    return;
+  if (!initialized) {
+    if (!startQueue) startQueue = xQueueCreate(1, sizeof(StartRequest));
+    if (!rxBuffer) rxBuffer = xStreamBufferCreate(RX_BUFFER_BYTES, 1);
+    if (!startQueue || !rxBuffer || !BLEDevice::init(BLE_NAME)) {
+      logf("BLE init FAILED\n");
+      return;
+    }
+    BLEDevice::setMTU(517);  // the most BLE allows; the page's device decides what is used
+
+    BLEServer* server = BLEDevice::createServer();
+    server->setCallbacks(&serverCallbacks);
+    BLEService* service = server->createService(SERVICE_UUID);
+    service->createCharacteristic(BUILD_UUID, BLECharacteristic::PROPERTY_READ)
+        ->setValue(__DATE__ " " __TIME__);
+    service->createCharacteristic(CONTROL_UUID, BLECharacteristic::PROPERTY_WRITE)
+        ->setCallbacks(&controlCallbacks);
+    service->createCharacteristic(DATA_UUID, BLECharacteristic::PROPERTY_WRITE_NR)
+        ->setCallbacks(&dataCallbacks);
+    statusChr = service->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+    service->start();
+
+    // The service UUID goes in the advertisement; the name doesn't fit beside it, so the library
+    // puts it in the scan response.
+    BLEDevice::getAdvertising()->addServiceUUID(SERVICE_UUID);
+    initialized = true;
   }
-  BLEDevice::setMTU(517);  // the most BLE allows; the page's device decides what is used
-
-  BLEServer* server = BLEDevice::createServer();
-  server->setCallbacks(&serverCallbacks);
-  BLEService* service = server->createService(SERVICE_UUID);
-  service->createCharacteristic(BUILD_UUID, BLECharacteristic::PROPERTY_READ)
-      ->setValue(__DATE__ " " __TIME__);
-  service->createCharacteristic(CONTROL_UUID, BLECharacteristic::PROPERTY_WRITE)
-      ->setCallbacks(&controlCallbacks);
-  service->createCharacteristic(DATA_UUID, BLECharacteristic::PROPERTY_WRITE_NR)
-      ->setCallbacks(&dataCallbacks);
-  statusChr = service->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_NOTIFY);
-  service->start();
-
-  // The service UUID goes in the advertisement; the name doesn't fit beside it, so the library
-  // puts it in the scan response.
-  BLEDevice::getAdvertising()->addServiceUUID(SERVICE_UUID);
   running = true;
   BLEDevice::startAdvertising();
   logf("BLE advertising as \"%s\", address %s\n", BLE_NAME, BLEDevice::getAddress().toString().c_str());
@@ -285,8 +293,17 @@ void bleStart() {
 
 void bleStop() {
   if (!running) return;
-  running = false;
+  running = false;  // first, so onDisconnect() doesn't start advertising again
+  if (receiving) endTransfer();
+  BLEDevice::getAdvertising()->stop();
+  if (linkUp) BLEDevice::getServer()->disconnect(BLEDevice::getServer()->getConnId());
+}
+
+void bleShutdown() {
+  bleStop();
+  if (!initialized) return;
   BLEDevice::deinit(false);
+  initialized = false;
 }
 
 void bleTask() {
@@ -296,4 +313,10 @@ void bleTask() {
 }
 
 bool bleConnected() { return linkUp; }
+bool bleAdvertising() { return running && !linkUp && BLEDevice::getAdvertising()->isAdvertising(); }
 bool bleBusy() { return receiving; }
+bool bleClipReceived() {
+  bool r = clipReceived;
+  clipReceived = false;
+  return r;
+}

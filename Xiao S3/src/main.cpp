@@ -1,8 +1,13 @@
 // Calling bird: touch-triggered clip player.
 // Sleeps in deep sleep with the touch electrode on D0 as the wake source. A touch wakes it, it plays
-// /clip.wav from LittleFS, waits for the finger to lift, then stays awake and connectable over
-// Bluetooth for CONNECT_WINDOW_S before going back to sleep. On power-on or reset it measures the
-// electrode's idle reading (keep clear of it) instead of playing, then does the same.
+// /clip.wav from LittleFS, waits for the finger to lift, then goes straight back to sleep. On power-on
+// or reset it beeps once a second for SETTLE_S seconds (time to stand the bird in its base), gives a
+// long beep, then measures the electrode's idle reading (keep clear of it) instead of playing, and sleeps.
+// Bluetooth: holding the touch for HOLD_MS (checked every HOLD_CHECK_MS) stops the clip and turns
+// Bluetooth on, with a short beep every second while it's advertising (none once connected, so the amp
+// is off during a transfer). It turns off again once nothing has been connected for BLE_WAIT_S. Otherwise Bluetooth stays off, for the lowest battery use. New firmware goes
+// in over USB with the BOOT/RESET buttons; USE_DEEP_SLEEP 0 gives a version that behaves the same but
+// never sleeps, so USB stays up for uploads.
 // It also wakes every RECAL_HOURS to re-measure the idle reading and re-arm the touch wake-up,
 // so slow drift (temperature, humidity, things placed near the bird) doesn't build up.
 //
@@ -26,10 +31,9 @@
 // an MP3 and sends it over Bluetooth (bluetooth.cpp). It can also be made by tools/make_clips.py into
 // data/clip.wav and uploaded with `pio run -t uploadfs`.
 //
-// Recovery: reset can't be pressed once the bird is closed, so every fault must end with the bird
-// connectable. A crash or failed ESP_ERROR_CHECK restarts the chip; a watchdog restarts it if loop()
-// hangs; a touch sensor that won't start is left off rather than stopping the boot; in awake mode it
-// also restarts every RECAL_HOURS when idle. bluetooth.cpp looks after the link itself.
+// Recovery: every fault must end with the bird working again without the buttons. A crash or failed ESP_ERROR_CHECK restarts the chip; a watchdog restarts it if loop()
+// hangs; a touch sensor that won't start is left off rather than stopping the boot.
+// bluetooth.cpp looks after the link itself.
 
 #include <Arduino.h>
 
@@ -53,7 +57,7 @@ constexpr int TOUCH_CHANNEL = 1;               // XIAO D0 = GPIO1 = touch channe
 // awake against the measured idle reading. Touch adds ~+1,350 counts; noise is ~10 counts and the
 // idle reading has drifted ~50 counts between wakes. Was 600; 400 for more sensitivity. The release
 // check uses half of this, so the finger must also be further away before it goes back to sleep.
-constexpr uint32_t TOUCH_WAKE_THRESHOLD = 200;
+constexpr uint32_t TOUCH_WAKE_THRESHOLD = 80;
 // Charge/discharge cycles per measurement. Readings (and the touch delta) scale with this; 500 is
 // what Arduino used, so readings and the threshold above are unchanged. A measurement takes ~2 ms.
 constexpr uint32_t TOUCH_CHARGE_TIMES = 500;
@@ -68,20 +72,35 @@ constexpr uint32_t TOUCH_SLEEP_INTERVAL_MS = 200;  // was 100
 // RECAL_HOURS timer wakes it. 1 = normal.
 #define TOUCH_WAKE_ENABLED 1
 
-// Periodic recalibration; 0 = off. Deep-sleep mode: a brief wake-up. Awake mode: a restart, which also
-// clears any fault that nothing else noticed.
+// Periodic recalibration; 0 = off. A brief timer wake-up (in awake mode, the same without the sleep).
 constexpr uint32_t RECAL_HOURS = 6;
 
-// Deep-sleep mode: how long to stay awake and connectable after a touch, power-on or restart. It stays
-// awake for as long as a page is connected. BLE uses far more current than sleep, so keep this short.
-constexpr uint32_t CONNECT_WINDOW_S = 30;
+// Power-on countdown before the idle reading: a short beep at 0, 1, ... SETTLE_S-1 seconds, then a long
+// beep at SETTLE_S seconds, after which the reading is taken (~0.5 s). Hands off from the long beep.
+constexpr uint32_t SETTLE_S = 5;
+constexpr uint32_t BEEP_HZ = 2000;
+constexpr uint32_t BEEP_SHORT_MS = 60;
+constexpr uint32_t BEEP_LONG_MS = 400;
+constexpr float BEEP_LEVEL = 0.25f;  // of full scale (-12 dBFS); the clip peaks at -3 dBFS
+
+// Long touch for Bluetooth: from the start of onTouch(), the electrode is checked every HOLD_CHECK_MS;
+// if every check up to HOLD_MS finds it touched, the clip stops and Bluetooth comes on.
+constexpr uint32_t HOLD_CHECK_MS = 500;
+constexpr uint32_t HOLD_MS = 3000;
+constexpr uint32_t BLE_WAIT_S = 30;       // Bluetooth turns off once nothing has been connected this long
+constexpr uint32_t BLE_BEEP_MS = 1000;    // short beep this often while advertising
+// After a clip is received: time for the DONE notification to reach the page before disconnecting.
+constexpr uint32_t BLE_DONE_LINGER_MS = 500;
 
 constexpr uint32_t WATCHDOG_S = 30;  // restart if loop() is stuck for this long
 
 constexpr uint32_t CLIP_SAMPLE_RATE = 16000;  // the only format accepted: 16 kHz, mono, 16-bit PCM
 
-// 0 = stay awake and poll the touch electrode instead of using deep sleep. USB stays connected,
-// so uploads work without the BOOT/RESET buttons. Detection is in software against touchIdle.
+// 1 = deep sleep between touches; uploads need the BOOT/RESET buttons.
+// 0 = the same behaviour without sleeping, so USB stays connected and uploads work without the buttons.
+// Where it would sleep, loop() polls the touch electrode at the sleep interval and decides a touch the way
+// the sleep hardware does (see loop()); where it would wake, it runs the same code as the wake-up.
+// Bluetooth (long touch) works the same in both modes.
 #define USE_DEEP_SLEEP 0
 
 RTC_DATA_ATTR static uint32_t touchIdle = 0;  // idle reading, kept through deep sleep
@@ -107,9 +126,13 @@ static void audioInit(uint32_t rate) {
   queueFrames = chanCfg.dma_desc_num * chanCfg.dma_frame_num;
 
   i2s_pdm_tx_config_t cfg = {
-      .clk_cfg = I2S_PDM_TX_CLK_DEFAULT_CONFIG(rate),  // Fpdm = 128 x rate: 2.048 MHz at 16 kHz
+      .clk_cfg = I2S_PDM_TX_CLK_DEFAULT_CONFIG(rate),
       .slot_cfg = I2S_PDM_TX_SLOT_DAC_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
   };
+  // Fixed-clock mode: fp 960, fs = rate/100 gives a 6.144 MHz PDM clock whatever the sample rate.
+  // The default (fs 480) gave 128 x rate = 2.048 MHz, which left a lot of shaped noise near the
+  // PAM8302's 250 kHz switching frequency, suspected of mixing down into the audio band as hiss.
+  cfg.clk_cfg.up_sample_fs = rate / 100;
   cfg.slot_cfg.hp_en = false;  // no filtering in the converter
   cfg.gpio_cfg.clk = I2S_GPIO_UNUSED;
   cfg.gpio_cfg.dout = AUDIO_PIN;
@@ -121,6 +144,43 @@ static void audioInit(uint32_t rate) {
 static void writeSamples(const int16_t* p, size_t n) {
   size_t written;
   ESP_ERROR_CHECK(i2s_channel_write(tx, p, n * sizeof(int16_t), &written, portMAX_DELAY));
+}
+
+// Returns once everything written so far has played: i2s_channel_write returns once data is queued,
+// so a full DMA queue of silence goes in behind it.
+static void drainAudio() {
+  static const int16_t silence[256] = {};
+  for (size_t n = 0; n < queueFrames; n += 256) writeSamples(silence, 256);
+}
+
+// A sine beep with 5 ms fades, so no clicks. The amp must already be on.
+static void beep(uint32_t ms) {
+  static int16_t buf[256];
+  if (!tx) audioInit(CLIP_SAMPLE_RATE);
+  const uint32_t n = CLIP_SAMPLE_RATE * ms / 1000;
+  const float ramp = CLIP_SAMPLE_RATE * 0.005f;
+  const float w = 2.0f * float(M_PI) * BEEP_HZ / CLIP_SAMPLE_RATE;
+  for (uint32_t i = 0; i < n;) {
+    size_t k = 0;
+    for (; k < 256 && i < n; ++k, ++i) {
+      float env = min(1.0f, min(i, n - 1 - i) / ramp);
+      buf[k] = int16_t(32767.0f * BEEP_LEVEL * env * sinf(w * i));
+    }
+    writeSamples(buf, k);
+  }
+  drainAudio();
+}
+
+// Power-on: time to put the bird down before the idle reading. The amp stays on for the whole countdown
+// (not switched per beep, so no beep is cut short by its start-up) and is off before the reading.
+static void settleCountdown() {
+  gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);
+  uint32_t t0 = millis();
+  for (uint32_t i = 0; i <= SETTLE_S; ++i) {
+    while (millis() - t0 < i * 1000) delay(1);
+    beep(i < SETTLE_S ? BEEP_SHORT_MS : BEEP_LONG_MS);
+  }
+  gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
 }
 
 static bool fsMounted = false;
@@ -202,9 +262,9 @@ bool clipValid(const char* path) {
 }
 
 // Plays the clip from LittleFS. Returns false (without touching the amp) if there's no valid clip.
-static bool playClip() {
+// stop() is called about every 64 ms; if it returns true the clip fades out over 10 ms and stops.
+static bool playClip(bool (*stop)()) {
   static int16_t buf[1024];  // 64 ms per read at 16 kHz
-  static const int16_t silence[256] = {};
 
   File f;
   uint32_t remaining;
@@ -215,6 +275,15 @@ static bool playClip() {
   gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);  // amp on
   while (remaining) {
     feedLoopWDT();
+    if (stop()) {
+      // Fade out rather than cut, so there's no click; the amp then goes off with the output at 0.
+      constexpr size_t FADE = CLIP_SAMPLE_RATE / 100;  // 10 ms
+      size_t got = f.read(reinterpret_cast<uint8_t*>(buf), min(remaining, uint32_t(FADE * 2))) / 2;
+      for (size_t i = 0; i < got; ++i) buf[i] = int32_t(buf[i]) * int32_t(got - i) / int32_t(got);
+      if (got) writeSamples(buf, got);
+      logf("Clip stopped\n");
+      break;
+    }
     size_t want = min(remaining, uint32_t(sizeof(buf)));
     size_t got = f.read(reinterpret_cast<uint8_t*>(buf), want) & ~size_t(1);
     if (!got) break;
@@ -222,9 +291,7 @@ static bool playClip() {
     remaining -= got;
   }
   f.close();
-  // i2s_channel_write returns once data is queued; queueing a full buffer of silence after the
-  // clip means the clip has finished playing when this loop returns.
-  for (size_t n = 0; n < queueFrames; n += 256) writeSamples(silence, 256);
+  drainAudio();  // the clip has finished playing when this returns
   gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);  // amp off
   return true;
 }
@@ -359,6 +426,8 @@ static bool waitForRelease() {
   return true;
 }
 
+constexpr uint32_t SETTLE_MS = 1000;  // after release, before re-measuring idle and going to sleep
+
 // Re-measure the idle reading. With a hand on the electrode this gives a high value, so loop() does it
 // again when the reading drops well below it.
 static void recalibrate() {
@@ -366,13 +435,14 @@ static void recalibrate() {
   logf("Recalibrated, touch idle %lu\n", (unsigned long)touchIdle);
 }
 
-static void sleepForever() {
-  // No pin holds: in deep sleep the pins float, and the external resistors set the safe state:
-  // the 1k (via 4.7k) pulls the amp input node to GND, and the 100k pull-down keeps SD low.
-  if (tx) {
-    ESP_ERROR_CHECK(i2s_channel_disable(tx));
-    ESP_ERROR_CHECK(i2s_del_channel(tx));
-  }
+static void audioStop() {
+  if (!tx) return;
+  ESP_ERROR_CHECK(i2s_channel_disable(tx));
+  ESP_ERROR_CHECK(i2s_del_channel(tx));
+  tx = nullptr;
+}
+
+static void logBeforeSleep() {
   logf("Before sleep: touch");
   for (int i = 0; i < 5; ++i) {
     logf(" %lu", (unsigned long)touchReadValue());
@@ -381,17 +451,96 @@ static void sleepForever() {
   logf(" (idle %lu, threshold +%lu, sleep interval %lu ms)\n", (unsigned long)touchIdle,
        (unsigned long)TOUCH_WAKE_THRESHOLD, (unsigned long)TOUCH_SLEEP_INTERVAL_MS);
   LOG_SERIAL.flush();
+}
+
+static void sleepForever() {
+  // No pin holds: in deep sleep the pins float, and the external resistors set the safe state:
+  // the 1k (via 4.7k) pulls the amp input node to GND, and the 100k pull-down keeps SD low.
+  audioStop();
+  bleShutdown();  // ESP-IDF: Bluetooth must be disabled before deep sleep
+  logBeforeSleep();
   touchArmSleep();
   if (RECAL_HOURS) esp_sleep_enable_timer_wakeup(uint64_t(RECAL_HOURS) * 3600ULL * 1000000ULL);
   gpio_set_level(LED_PIN, 1);  // LED off: if it stays lit or keeps relighting, sleep isn't happening
   esp_deep_sleep_start();
 }
 
-// What happens on a touch: play the clip (or flicker the LED if there is none), then wait for the
-// finger to lift.
+// Long-touch tracking. "Touched" uses the same level as waitForRelease(): idle + half the threshold.
+static bool holding;           // every check so far has found the electrode touched
+static uint32_t holdStart, nextHoldCheck;
+
+static bool touched() { return touchReadValue() > touchIdle + TOUCH_WAKE_THRESHOLD / 2; }
+
+// Call often. Checks the electrode every HOLD_CHECK_MS; returns true once it has been touched at every
+// check for HOLD_MS. The first check that finds no touch ends the hold for good.
+static bool holdComplete() {
+  if (!holding) return false;
+  uint32_t now = millis();
+  if (int32_t(now - nextHoldCheck) >= 0) {
+    nextHoldCheck += HOLD_CHECK_MS;
+    if (!touched()) {
+      holding = false;
+      return false;
+    }
+  }
+  return now - holdStart >= HOLD_MS;
+}
+
+// Bluetooth on until a clip has been received (then it disconnects and the session ends) or nothing has
+// been connected for BLE_WAIT_S. It beeps every BLE_BEEP_MS only while
+// it is actually advertising: not if Bluetooth failed to start, and not while connected, so the amp is
+// off during a transfer; beeping resumes if the page disconnects and it advertises again. The amp stays
+// on through each run of beeps (not switched per beep, so none is cut short by its start-up).
+static void bleSession() {
+  logf("Long touch: Bluetooth on\n");
+  uint32_t t0 = millis();
+  bleStart();  // blocks while the stack initialises (first call after boot only)
+  logf("bleStart took %lu ms\n", (unsigned long)(millis() - t0));
+  bool beeping = false;
+  uint32_t lastLink = millis(), nextBeep = 0, doneAt = 0;
+  bool done = false;
+  for (;;) {
+    feedLoopWDT();
+    bleTask();
+    uint32_t now = millis();
+    if (bleClipReceived()) {
+      done = true;
+      doneAt = now;
+    }
+    if (done && now - doneAt >= BLE_DONE_LINGER_MS) break;  // bleStop() below disconnects the page
+    if (bleConnected() || bleBusy()) lastLink = now;
+    else if (now - lastLink >= BLE_WAIT_S * 1000) break;
+
+    bool advertising = bleAdvertising();
+    if (advertising && !beeping) {
+      gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);
+      logf("Advertising: amp on, beeping\n");
+      beeping = true;
+      nextBeep = now + 100;  // give the amp a moment to start before the first beep
+    } else if (!advertising && beeping) {
+      gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
+      logf("Not advertising (connected?): amp off\n");
+      beeping = false;
+    }
+    if (beeping && int32_t(now - nextBeep) >= 0) {
+      beep(BEEP_SHORT_MS);  // ~150 ms with the drain
+      nextBeep += BLE_BEEP_MS;
+    }
+    delay(5);
+  }
+  gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
+  bleStop();
+  logf("Bluetooth off\n");
+}
+
+// What happens on a touch: play the clip (or flicker the LED if there is none) while timing the touch.
+// A long touch stops the clip and runs a Bluetooth session. Then wait for the finger to lift.
 static void onTouch() {
   gpio_set_level(LED_PIN, 0);  // LED on
-  if (!playClip()) {
+  holding = true;
+  holdStart = millis();
+  nextHoldCheck = holdStart + HOLD_CHECK_MS;
+  if (!playClip(holdComplete)) {
     for (int i = 0; i < 10; ++i) {  // no valid clip: ~1 s of fast flicker instead of sound
       gpio_set_level(LED_PIN, 1);
       delay(50);
@@ -399,8 +548,22 @@ static void onTouch() {
       delay(50);
     }
   }
+  // The clip may have finished before HOLD_MS: keep timing until the finger lifts or the hold completes.
+  while (holding && !holdComplete()) {
+    feedLoopWDT();
+    delay(10);
+  }
+  if (holding) bleSession();
   if (!waitForRelease()) {
     logf("Release wait timed out\n");
+    recalibrate();
+  } else {
+    // Entry to deep sleep resets the wake benchmark to the reading at that moment. Going to sleep
+    // straight after the finger lifted made the next touch less sensitive; waiting ~1.5 s fixed it.
+    // Logs showed no recovery curve after release, just noise, so a fixed delay is enough. Then
+    // re-measure idle (~0.5 s, so ~1.5 s in all): otherwise touchIdle is only measured at power-on,
+    // on the timer wake and after a release timeout, and drift eats into waitForRelease's margin.
+    delay(SETTLE_MS);
     recalibrate();
   }
 }
@@ -415,13 +578,12 @@ static void watchdogStart() {
   enableLoopWDT();
 }
 
-// Power-on, reset or restart. Bluetooth first, so that it's up whatever happens with the touch sensor,
-// and so that the idle reading is taken with the radio running.
+// Power-on, reset or restart: countdown, then the idle reading.
 static void coldStart() {
-  delay(1000);  // time for a serial monitor to attach
-  bleStart();
   touchInit();
+  settleCountdown();  // also gives a serial monitor time to attach
   touchIdle = measureTouchIdle();
+  logf("Touch idle %lu, threshold +%lu\n", (unsigned long)touchIdle, (unsigned long)TOUCH_WAKE_THRESHOLD);
 }
 
 void setup() {
@@ -442,54 +604,55 @@ void setup() {
   if (cause == ESP_SLEEP_WAKEUP_TIMER) {
     touchInit();
     recalibrate();
-    sleepForever();
   } else if (cause == ESP_SLEEP_WAKEUP_TOUCHPAD) {
     touchInit();
-    onTouch();   // before Bluetooth, which takes a while to start
-    bleStart();
+    onTouch();
   } else {
     coldStart();
   }
+  sleepForever();  // every path ends here: loop() never runs in this mode
 #else
-  logf("Reset reason %d\n", int(esp_reset_reason()));
+  logf("Awake mode (no deep sleep), reset reason %d\n", int(esp_reset_reason()));
   coldStart();
+  // loop() then does what sleepForever() would.
 #endif
-  logf("Ready, touch idle %lu, threshold +%lu\n", (unsigned long)touchIdle,
-       (unsigned long)TOUCH_WAKE_THRESHOLD);
-  gpio_set_level(LED_PIN, 1);  // LED off while waiting for a touch
 }
 
+// Awake mode only (USE_DEEP_SLEEP 0): stands in for deep sleep and the wake-ups.
+// "Sleep" starts as sleepForever() does: audio shut down, the same log line, and the benchmark reset to
+// the reading at that moment. Then, like the sleep hardware (settings in touchSetup()/touchArmSleep()):
+// one reading every TOUCH_SLEEP_INTERVAL_MS; a touch is one reading above the benchmark by
+// TOUCH_WAKE_THRESHOLD (debounce_cnt 1); the benchmark follows drift through an IIR 1/64 filter that
+// only updates while the reading is within a quarter of the threshold of it (denoise_lvl 1).
+// A "touch wake" runs onTouch() and a "timer wake" after RECAL_HOURS runs recalibrate(), as setup() does
+// in deep-sleep mode. Differences from real sleep: the touch sensor keeps scanning every ~2 ms with the
+// RTC peripherals powered (it reports its latest reading), and the CPU, USB and radio clocks stay on,
+// so readings may differ slightly from those the sleep hardware takes.
 void loop() {
-  static uint32_t lastUse = millis();  // last touch or Bluetooth connection
+  static bool asleep = false;
+  static float benchmark = 0;
+  static uint32_t sleptAt = 0;
 
-  bleTask();
-  if (bleConnected()) lastUse = millis();
-  if (bleBusy()) {  // ignore touches while a clip is arriving
-    delay(1);
-    return;
+  if (!asleep) {
+    audioStop();
+    logBeforeSleep();
+    benchmark = touchReadValue();
+    sleptAt = millis();
+    asleep = true;
+    gpio_set_level(LED_PIN, 1);  // LED off, as in sleep
   }
 
-  uint32_t raw = touchReadValue();
-  if (raw > touchIdle + TOUCH_WAKE_THRESHOLD) {
-    logf("Touch: %lu (idle %lu)\n", (unsigned long)raw, (unsigned long)touchIdle);
+  delay(TOUCH_SLEEP_INTERVAL_MS);
+  float raw = touchReadValue();
+  if (raw > benchmark + TOUCH_WAKE_THRESHOLD) {
+    logf("Touch wake (awake mode): %lu, benchmark %lu\n", (unsigned long)raw, (unsigned long)benchmark);
     onTouch();
-    gpio_set_level(LED_PIN, 1);  // LED off
-    lastUse = millis();
-  } else if (raw + TOUCH_WAKE_THRESHOLD / 2 < touchIdle) {
-    recalibrate();  // the idle reading was taken with a hand on the bird
+    asleep = false;
+  } else if (RECAL_HOURS && millis() - sleptAt >= RECAL_HOURS * 3600000UL) {
+    logf("Timer wake (awake mode)\n");
+    recalibrate();
+    asleep = false;
+  } else if (fabsf(raw - benchmark) <= TOUCH_WAKE_THRESHOLD / 4.0f) {
+    benchmark += (raw - benchmark) / 64.0f;
   }
-
-#if USE_DEEP_SLEEP
-  if (millis() - lastUse > CONNECT_WINDOW_S * 1000) {
-    bleStop();
-    sleepForever();
-  }
-#else
-  if (RECAL_HOURS && millis() > RECAL_HOURS * 3600000UL && millis() - lastUse > 60000) {
-    logf("Periodic restart\n");
-    LOG_SERIAL.flush();
-    ESP.restart();
-  }
-#endif
-  delay(50);
 }

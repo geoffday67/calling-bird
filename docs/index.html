@@ -286,7 +286,7 @@
       if (!bird) return;  // still connecting: connect() reports it
       bird = null;
       $('link').textContent = 'Disconnected.';
-      if (transfer) {
+      if (transfer && !transfer.done) {  // after DONE the bird disconnects by itself: not an error
         transfer.error = LINK_LOST;
         transfer.wake();
       }
