@@ -89,6 +89,7 @@ constexpr uint32_t HOLD_CHECK_MS = 500;
 constexpr uint32_t HOLD_MS = 3000;
 constexpr uint32_t BLE_WAIT_S = 30;       // Bluetooth turns off once nothing has been connected this long
 constexpr uint32_t BLE_BEEP_MS = 1000;    // short beep this often while advertising
+constexpr uint32_t AMP_START_MS = 100;    // amp on to first beep; a guess: the datasheet gives no figure
 // After a clip is received: time for the DONE notification to reach the page before disconnecting.
 constexpr uint32_t BLE_DONE_LINGER_MS = 500;
 
@@ -101,7 +102,7 @@ constexpr uint32_t CLIP_SAMPLE_RATE = 16000;  // the only format accepted: 16 kH
 // Where it would sleep, loop() polls the touch electrode at the sleep interval and decides a touch the way
 // the sleep hardware does (see loop()); where it would wake, it runs the same code as the wake-up.
 // Bluetooth (long touch) works the same in both modes.
-#define USE_DEEP_SLEEP 0
+#define USE_DEEP_SLEEP 1
 
 RTC_DATA_ATTR static uint32_t touchIdle = 0;  // idle reading, kept through deep sleep
 RTC_DATA_ATTR static uint32_t bootCount = 0;
@@ -418,8 +419,13 @@ static uint32_t measureTouchIdle() {
 // Returns false if it gave up after 10 s (still touched, or the idle reading has drifted).
 static bool waitForRelease() {
   uint32_t t0 = millis();
-  while (touchReadValue() > touchIdle + TOUCH_WAKE_THRESHOLD / 2) {
-    if (millis() - t0 > 10000) return false;
+  uint32_t v;
+  while ((v = touchReadValue()) > touchIdle + TOUCH_WAKE_THRESHOLD / 2) {
+    if (millis() - t0 > 10000) {
+      logf("Release wait timed out: touch %lu, idle %lu, release below %lu\n", (unsigned long)v,
+           (unsigned long)touchIdle, (unsigned long)(touchIdle + TOUCH_WAKE_THRESHOLD / 2));
+      return false;
+    }
     feedLoopWDT();
     delay(50);
   }
@@ -469,8 +475,6 @@ static void sleepForever() {
 static bool holding;           // every check so far has found the electrode touched
 static uint32_t holdStart, nextHoldCheck;
 
-static bool touched() { return touchReadValue() > touchIdle + TOUCH_WAKE_THRESHOLD / 2; }
-
 // Call often. Checks the electrode every HOLD_CHECK_MS; returns true once it has been touched at every
 // check for HOLD_MS. The first check that finds no touch ends the hold for good.
 static bool holdComplete() {
@@ -478,7 +482,10 @@ static bool holdComplete() {
   uint32_t now = millis();
   if (int32_t(now - nextHoldCheck) >= 0) {
     nextHoldCheck += HOLD_CHECK_MS;
-    if (!touched()) {
+    uint32_t v = touchReadValue();
+    logf("Hold check at %lu ms: touch %lu, needs > %lu\n", (unsigned long)(now - holdStart),
+         (unsigned long)v, (unsigned long)(touchIdle + TOUCH_WAKE_THRESHOLD / 2));
+    if (v <= touchIdle + TOUCH_WAKE_THRESHOLD / 2) {
       holding = false;
       return false;
     }
@@ -516,7 +523,7 @@ static void bleSession() {
       gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);
       logf("Advertising: amp on, beeping\n");
       beeping = true;
-      nextBeep = now + 100;  // give the amp a moment to start before the first beep
+      nextBeep = now + AMP_START_MS;  // give the amp a moment to start before the first beep
     } else if (!advertising && beeping) {
       gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
       logf("Not advertising (connected?): amp off\n");
@@ -533,29 +540,59 @@ static void bleSession() {
   logf("Bluetooth off\n");
 }
 
-// What happens on a touch: play the clip (or flicker the LED if there is none) while timing the touch.
+// Signals with the speaker (the LED can't be seen once the bird is closed). The amp is switched on once
+// for each signal, not per beep, with AMP_START_MS before the first beep.
+
+// No valid clip: three quick beeps instead of the clip.
+static void noClipSignal() {
+  gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);
+  delay(AMP_START_MS);
+  for (int i = 0; i < 3; ++i) {
+    beep(BEEP_SHORT_MS);  // ~150 ms with the drain
+    delay(50);
+  }
+  gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
+}
+
+// After a Bluetooth session: short beeps every BLE_BEEP_MS through the settle time, silence for the idle
+// reading (amp off, so it can't disturb it), then a long beep: ready for a touch.
+static void afterBleSignalAndRecalibrate() {
+  gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);
+  delay(AMP_START_MS);
+  uint32_t t0 = millis();
+  for (uint32_t t = 0; t < SETTLE_MS; t += BLE_BEEP_MS) {
+    while (millis() - t0 < t) delay(1);
+    beep(BEEP_SHORT_MS);
+  }
+  while (millis() - t0 < SETTLE_MS) delay(1);
+  gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
+  recalibrate();
+  gpio_set_level(AMP_SD_PIN, AMP_ON_LEVEL);
+  delay(AMP_START_MS);
+  beep(BEEP_LONG_MS);
+  gpio_set_level(AMP_SD_PIN, !AMP_ON_LEVEL);
+}
+
+// What happens on a touch: play the clip (or three quick beeps if there is none) while timing the touch.
 // A long touch stops the clip and runs a Bluetooth session. Then wait for the finger to lift.
 static void onTouch() {
   gpio_set_level(LED_PIN, 0);  // LED on
   holding = true;
   holdStart = millis();
   nextHoldCheck = holdStart + HOLD_CHECK_MS;
-  if (!playClip(holdComplete)) {
-    for (int i = 0; i < 10; ++i) {  // no valid clip: ~1 s of fast flicker instead of sound
-      gpio_set_level(LED_PIN, 1);
-      delay(50);
-      gpio_set_level(LED_PIN, 0);
-      delay(50);
-    }
-  }
+  if (!playClip(holdComplete)) noClipSignal();
   // The clip may have finished before HOLD_MS: keep timing until the finger lifts or the hold completes.
   while (holding && !holdComplete()) {
     feedLoopWDT();
     delay(10);
   }
-  if (holding) bleSession();
-  if (!waitForRelease()) {
-    logf("Release wait timed out\n");
+  if (holding) {
+    bleSession();
+    // No release wait: the finger has been off for the whole session, and touchIdle is from before it
+    // (the previous touch, possibly long ago, and without the radio's effect on the readings), so the
+    // release check could time out on drift alone. The fresh idle reading here replaces it.
+    afterBleSignalAndRecalibrate();
+  } else if (!waitForRelease()) {
     recalibrate();
   } else {
     // Entry to deep sleep resets the wake benchmark to the reading at that moment. Going to sleep
