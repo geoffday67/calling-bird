@@ -4,19 +4,23 @@
 // Sleeps in deep sleep with the switch on D0 as the wake source. A press wakes it, it plays /clip.wav
 // from LittleFS, waits for the switch to be released, then goes straight back to sleep. On power-on or
 // reset it gives one long beep (ready) and sleeps.
-// Bluetooth: holding the switch for HOLD_MS (checked every HOLD_CHECK_MS) stops the clip and turns
+// Bluetooth: holding the switch for HOLD_MS (released for under HOLD_RELEASE_MS) stops the clip and turns
 // Bluetooth on, with a short beep every second while it's advertising (none once connected, so the amp
 // is off during a transfer). It turns off again once nothing has been connected for BLE_WAIT_S.
 // Otherwise Bluetooth stays off, for the lowest battery use. New firmware goes in over USB with the
 // BOOT/RESET buttons; USE_DEEP_SLEEP 0 gives a version that behaves the same but never sleeps, so USB
 // stays up for uploads.
 //
-// Switch: D0 (GPIO0, an LP GPIO, so it can wake the chip) to GND when pressed. Deep-sleep wake is EXT1,
-// any-low (the C6 has no EXT0). The pull-up is the internal LP one (SWITCH_INTERNAL_PULLUP 1, held
-// through sleep) or an external resistor to 3V3 (SWITCH_INTERNAL_PULLUP 0; ESP-IDF recommends an
-// external pull-up for low-level wake). A normally-open switch draws nothing while open.
-// If the switch is still closed when it's time to sleep (stuck, or something resting on it), EXT1 would
-// wake the chip again at once and flatten the battery, so it sleeps on a timer instead and checks again
+// Switch: D0 (GPIO0, an LP GPIO, so it can wake the chip) to GND when pressed. Deep-sleep wake on a low
+// level, by one of two mechanisms (WAKE_USE_GPIO): the C6's deep-sleep GPIO wake-up (the pad stays a
+// digital GPIO, its pull-up held through sleep with gpio_hold_en(), as ESP-IDF's own
+// gpio_deep_sleep_wakeup_prepare() does) or EXT1 any-low (the pad switched to the LP IO, with the LP pull-up).
+// The EXT1 version woke continually: the pin evidently read low in sleep, i.e. the LP pull-up wasn't
+// holding it up. The pull-up is internal (SWITCH_INTERNAL_PULLUP 1) or an external resistor to 3V3
+// (SWITCH_INTERNAL_PULLUP 0; ESP-IDF recommends an external pull-up for low-level wake, and one in
+// parallel with the internal one does no harm). A normally-open switch draws nothing while open.
+// If the switch is still closed when it's time to sleep (stuck, or something resting on it), a low-level
+// wake would fire again at once and flatten the battery, so it sleeps on a timer instead and checks again
 // every STUCK_RETRY_S.
 //
 // Audio: C6 hardware PCM-to-PDM (I2S0, one-line DAC mode) on D1 -> RC filter/divider -> PAM8302.
@@ -58,6 +62,8 @@ constexpr int AMP_ON_LEVEL = 1;                // 1: direct to SD; 0: via 2N7000
 constexpr gpio_num_t SWITCH_PIN = GPIO_NUM_0;  // XIAO D0: switch to GND, LOW = pressed. Must be GPIO0-7.
 // 1: internal pull-up (awake and, held, in deep sleep). 0: external pull-up to 3V3 fitted, internal off.
 #define SWITCH_INTERNAL_PULLUP 1
+// 1: deep-sleep GPIO wake-up (esp_deep_sleep_enable_gpio_wakeup). 0: EXT1 any-low (woke continually).
+#define WAKE_USE_GPIO 1
 #define ANTENNA_EXTERNAL 0  // 1: U.FL connector (GPIO14 HIGH); 0: on-board ceramic antenna
 
 // Debounce. A reading is "pressed" if most of SWITCH_SAMPLES readings SWITCH_SAMPLE_MS apart are low.
@@ -73,10 +79,13 @@ constexpr uint32_t BEEP_SHORT_MS = 60;
 constexpr uint32_t BEEP_LONG_MS = 400;
 constexpr float BEEP_LEVEL = 0.25f;  // of full scale (-12 dBFS); the clip peaks at -3 dBFS
 
-// Long press for Bluetooth: from the start of onPress(), the switch is checked every HOLD_CHECK_MS;
-// if every check up to HOLD_MS finds it pressed, the clip stops and Bluetooth comes on.
-constexpr uint32_t HOLD_CHECK_MS = 500;
+// Long press for Bluetooth: from the start of onPress() the switch is read on every holdComplete() call
+// (~every 64 ms while the clip plays, every 10 ms after). The hold ends only once the switch has read
+// released for HOLD_RELEASE_MS without a break, so a contact that breaks for a moment doesn't cancel it.
+// If it's still held at HOLD_MS, the clip stops and Bluetooth comes on. HOLD_LOG_MS: a log line this often.
 constexpr uint32_t HOLD_MS = 3000;
+constexpr uint32_t HOLD_RELEASE_MS = 150;
+constexpr uint32_t HOLD_LOG_MS = 500;
 constexpr uint32_t BLE_WAIT_S = 30;       // Bluetooth turns off once nothing has been connected this long
 constexpr uint32_t BLE_BEEP_MS = 1000;    // short beep this often while advertising
 constexpr uint32_t AMP_START_MS = 100;    // amp on to first beep; a guess: the datasheet gives no figure
@@ -86,6 +95,10 @@ constexpr uint32_t BLE_DONE_LINGER_MS = 500;
 constexpr uint32_t WATCHDOG_S = 30;  // restart if loop() is stuck for this long
 
 constexpr uint32_t CLIP_SAMPLE_RATE = 16000;  // the only format accepted: 16 kHz, mono, 16-bit PCM
+// Diagnostic: attenuate the clip by 6 dB per step (arithmetic right shift) before the PCM-to-PDM
+// converter. 0 = as stored (peaks at -3 dBFS). 1 = -6 dB: if the mid-clip whistling stops, the converter's
+// sigma-delta modulator is overloading; then keep the level down here and make it up in the analog gain.
+#define CLIP_ATTEN_SHIFT 0
 
 // 1 = deep sleep between presses; uploads need the BOOT/RESET buttons.
 // 0 = the same behaviour without sleeping, so USB stays connected and uploads work without the buttons.
@@ -146,17 +159,32 @@ static void drainAudio() {
 }
 
 // A sine beep with 5 ms fades, so no clicks. The amp must already be on.
+// Integer maths only in the sample loop. The C6 (RV32IMAC) has no FPU, so the S3 version's per-sample
+// sinf() and float maths ran in software, too slowly once the sinf() argument grew: the DMA queue ran dry
+// part way through each beep and auto_clear filled the gaps with silence, chopping the beep into chirps.
+// Now: a 256-entry sine table (built once) read by a 32-bit phase accumulator.
 static void beep(uint32_t ms) {
   static int16_t buf[256];
+  static int16_t sineTable[256];
+  static bool tableReady = false;
+  if (!tableReady) {
+    for (int i = 0; i < 256; ++i)
+      sineTable[i] = int16_t(lroundf(32767.0f * BEEP_LEVEL * sinf(2.0f * float(M_PI) * i / 256)));
+    tableReady = true;
+  }
   if (!tx) audioInit(CLIP_SAMPLE_RATE);
   const uint32_t n = CLIP_SAMPLE_RATE * ms / 1000;
-  const float ramp = CLIP_SAMPLE_RATE * 0.005f;
-  const float w = 2.0f * float(M_PI) * BEEP_HZ / CLIP_SAMPLE_RATE;
+  const int32_t ramp = CLIP_SAMPLE_RATE / 200;  // 5 ms
+  const uint32_t step = uint32_t((uint64_t(BEEP_HZ) << 32) / CLIP_SAMPLE_RATE);
+  uint32_t phase = 0;
   for (uint32_t i = 0; i < n;) {
     size_t k = 0;
     for (; k < 256 && i < n; ++k, ++i) {
-      float env = min(1.0f, min(i, n - 1 - i) / ramp);
-      buf[k] = int16_t(32767.0f * BEEP_LEVEL * env * sinf(w * i));
+      int32_t edge = int32_t(min(i, n - 1 - i));
+      int32_t v = sineTable[phase >> 24];
+      if (edge < ramp) v = v * edge / ramp;
+      buf[k] = int16_t(v);
+      phase += step;
     }
     writeSamples(buf, k);
   }
@@ -267,7 +295,8 @@ static bool playClip(bool (*stop)()) {
       // Fade out rather than cut, so there's no click; the amp then goes off with the output at 0.
       constexpr size_t FADE = CLIP_SAMPLE_RATE / 100;  // 10 ms
       size_t got = f.read(reinterpret_cast<uint8_t*>(buf), min(remaining, uint32_t(FADE * 2))) / 2;
-      for (size_t i = 0; i < got; ++i) buf[i] = int32_t(buf[i]) * int32_t(got - i) / int32_t(got);
+      for (size_t i = 0; i < got; ++i)
+        buf[i] = (int32_t(buf[i]) >> CLIP_ATTEN_SHIFT) * int32_t(got - i) / int32_t(got);
       if (got) writeSamples(buf, got);
       logf("Clip stopped\n");
       break;
@@ -275,6 +304,9 @@ static bool playClip(bool (*stop)()) {
     size_t want = min(remaining, uint32_t(sizeof(buf)));
     size_t got = f.read(reinterpret_cast<uint8_t*>(buf), want) & ~size_t(1);
     if (!got) break;
+#if CLIP_ATTEN_SHIFT
+    for (size_t i = 0; i < got / 2; ++i) buf[i] >>= CLIP_ATTEN_SHIFT;
+#endif
     writeSamples(buf, got / 2);
     remaining -= got;
   }
@@ -289,8 +321,9 @@ static bool playClip(bool (*stop)()) {
 // Called at every boot. After a deep-sleep wake the pin is still an RTC (LP) IO set up for EXT1:
 // hand it back to the digital GPIO matrix before reading it.
 static void switchInit() {
+  gpio_hold_dis(SWITCH_PIN);  // held through deep sleep by sleepForever() / ESP-IDF
   rtc_gpio_hold_dis(SWITCH_PIN);
-  rtc_gpio_deinit(SWITCH_PIN);
+  rtc_gpio_deinit(SWITCH_PIN);  // back to the digital GPIO matrix if EXT1 left it on the LP IO
   gpio_config_t io = {};
   io.pin_bit_mask = 1ULL << SWITCH_PIN;
   io.mode = GPIO_MODE_INPUT;
@@ -351,6 +384,21 @@ static void sleepForever() {
     logf("Switch closed: no switch wake, checking again in %lu s\n", (unsigned long)STUCK_RETRY_S);
     esp_sleep_enable_timer_wakeup(uint64_t(STUCK_RETRY_S) * 1000000ULL);
   } else {
+#if WAKE_USE_GPIO
+    // The pad stays digital: set its pull-up and hold the pad state through sleep. (With
+    // CONFIG_ESP_SLEEP_GPIO_ENABLE_INTERNAL_RESISTORS, ESP-IDF also enables the pull-up itself.)
+    if (SWITCH_INTERNAL_PULLUP) ESP_ERROR_CHECK(gpio_pullup_en(SWITCH_PIN));
+    ESP_ERROR_CHECK(gpio_pulldown_dis(SWITCH_PIN));
+    // Each pad also has a separate sleep configuration (IO MUX MCU_IE/MCU_WPU/MCU_WPD, used when SLP_SEL
+    // is set). With CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND (ESP-IDF default y on the C6), start-up code
+    // (esp_sleep_startup_init in sleep_gpio.c) sets every pad's sleep configuration to input off, no
+    // pulls, and turns SLP_SEL on. Give this pad input + pull-up in its sleep configuration too, so it
+    // is pulled up whichever configuration is in force.
+    ESP_ERROR_CHECK(gpio_sleep_set_direction(SWITCH_PIN, GPIO_MODE_INPUT));
+    ESP_ERROR_CHECK(gpio_sleep_set_pull_mode(SWITCH_PIN, SWITCH_INTERNAL_PULLUP ? GPIO_PULLUP_ONLY : GPIO_FLOATING));
+    ESP_ERROR_CHECK(gpio_hold_en(SWITCH_PIN));
+    ESP_ERROR_CHECK(esp_deep_sleep_enable_gpio_wakeup(1ULL << SWITCH_PIN, ESP_GPIO_WAKEUP_GPIO_LOW));
+#else
 #if SWITCH_INTERNAL_PULLUP
     // As ESP-IDF's deep_sleep example: the LP IO pull-up, kept through sleep (EXT1 locks the pad
     // state on entry to sleep and releases it on wake).
@@ -364,28 +412,48 @@ static void sleepForever() {
     ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(SWITCH_PIN));
 #endif
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(1ULL << SWITCH_PIN, ESP_EXT1_WAKEUP_ANY_LOW));
+#endif
   }
   ledSet(false);  // LED off: if it stays lit or keeps relighting, sleep isn't happening
   esp_deep_sleep_start();
 }
 
 // Long-press tracking.
-static bool holding;           // every check so far has found the switch pressed
-static uint32_t holdStart, nextHoldCheck;
+static bool holding;             // not yet released (for HOLD_RELEASE_MS) since the press
+static uint32_t holdStart;       // the press (start of onPress())
+static uint32_t lastLow;         // last time the switch read pressed
+static uint32_t nextHoldLog;
+static uint32_t lowReads, highReads;  // since the last log line
 
-// Call often. Checks the switch every HOLD_CHECK_MS; returns true once it has been pressed at every
-// check for HOLD_MS. The first check that finds it released ends the hold for good.
+static void holdBegin() {
+  holding = true;
+  holdStart = lastLow = millis();  // the wake itself was a press
+  nextHoldLog = holdStart + HOLD_LOG_MS;
+  lowReads = highReads = 0;
+}
+
+// Call often. Returns true once the switch has been held (no release of HOLD_RELEASE_MS) for HOLD_MS.
+// Once released, the hold is over for good.
 static bool holdComplete() {
   if (!holding) return false;
   uint32_t now = millis();
-  if (int32_t(now - nextHoldCheck) >= 0) {
-    nextHoldCheck += HOLD_CHECK_MS;
-    bool pressed = switchPressed();
-    logf("Hold check at %lu ms: switch %s\n", (unsigned long)(now - holdStart), pressed ? "pressed" : "released");
-    if (!pressed) {
-      holding = false;
-      return false;
-    }
+  if (switchRaw()) {
+    lastLow = now;
+    ++lowReads;
+  } else {
+    ++highReads;
+  }
+  if (int32_t(now - nextHoldLog) >= 0) {
+    nextHoldLog += HOLD_LOG_MS;
+    logf("Hold at %lu ms: %lu pressed / %lu released reads, last pressed %lu ms ago\n",
+         (unsigned long)(now - holdStart), (unsigned long)lowReads, (unsigned long)highReads,
+         (unsigned long)(now - lastLow));
+    lowReads = highReads = 0;
+  }
+  if (now - lastLow >= HOLD_RELEASE_MS) {
+    logf("Released at %lu ms\n", (unsigned long)(lastLow - holdStart));
+    holding = false;
+    return false;
   }
   return now - holdStart >= HOLD_MS;
 }
@@ -456,9 +524,8 @@ static void noClipSignal() {
 // The wake itself counts as the press: a quick tap may already be over by the time this runs.
 static void onPress() {
   ledSet(true);
-  holding = true;
-  holdStart = millis();
-  nextHoldCheck = holdStart + HOLD_CHECK_MS;
+  logf("Press: switch reads %s\n", switchRaw() ? "pressed" : "released");
+  holdBegin();
   if (!playClip(holdComplete)) noClipSignal();
   // The clip may have finished before HOLD_MS: keep timing until the switch is released or the hold completes.
   while (holding && !holdComplete()) {
@@ -508,7 +575,11 @@ void setup() {
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   logf("Boot %lu, wake cause %d, reset reason %d\n", (unsigned long)++bootCount, int(cause),
        int(esp_reset_reason()));
-  if (cause == ESP_SLEEP_WAKEUP_EXT1) {
+  if (cause == ESP_SLEEP_WAKEUP_GPIO || cause == ESP_SLEEP_WAKEUP_EXT1) {
+    if (cause == ESP_SLEEP_WAKEUP_GPIO)
+      logf("GPIO wake, mask 0x%llx\n", (unsigned long long)esp_sleep_get_gpio_wakeup_status());
+    else
+      logf("EXT1 wake, mask 0x%llx\n", (unsigned long long)esp_sleep_get_ext1_wakeup_status());
     onPress();
   } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
     // Only used while the switch was closed at sleep: sleepForever() checks it again.
