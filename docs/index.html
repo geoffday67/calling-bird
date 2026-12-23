@@ -97,6 +97,7 @@
       <label class="choice"><input type="radio" name="source" value="original" checked> Original</label>
       <label class="choice"><input type="radio" name="source" value="speech"> Words you type, spoken by a computer voice</label>
       <label class="choice"><input type="radio" name="source" value="file"> A sound file</label>
+      <label class="choice"><input type="radio" name="source" value="recording"> Your voice, recorded with the microphone</label>
     </fieldset>
 
     <div id="source-file" class="source" hidden>
@@ -142,6 +143,12 @@
       <audio id="original-preview" controls controlslist="nodownload noplaybackrate" hidden></audio>
     </div>
 
+    <div id="source-recording" class="source" hidden>
+      <button id="record">Record</button> <span id="elapsed"></span>
+      <label class="choice"><input id="quieten" type="checkbox" checked> Reduce background noise</label>
+      <audio id="recording-preview" controls controlslist="nodownload noplaybackrate" hidden></audio>
+    </div>
+
     <p id="clip" role="status"></p>
   </section>
 
@@ -163,6 +170,8 @@
       driveDb: 6,     // how far the loudest peak is pushed into the limiter
       attack: 80,     // samples: 5 ms
       release: 800,   // samples: 50 ms
+      recordingDb: -18,  // microphone recordings only: the most the voice may average (RMS). The original
+                         // voices average -18. Lower this if recordings are too loud on the bird.
     };
 
     const fromDb = (db) => 10 ** (db / 20);
@@ -211,12 +220,29 @@
       return y;
     }
 
-    function processSound(x) {
+    // RMS of the parts where someone is speaking: 20 ms frames within 20 dB of the loudest one.
+    function voiceLevel(x) {
+      const FRAME = RATE / 50;
+      const power = [];
+      for (let at = 0; at + FRAME <= x.length; at += FRAME) {
+        let sum = 0;
+        for (let k = at; k < at + FRAME; k++) sum += x[k] * x[k];
+        power.push(sum / FRAME);
+      }
+      const top = Math.max(...power);
+      const voiced = power.filter((v) => v > top / 100);
+      return Math.sqrt(voiced.reduce((sum, v) => sum + v, 0) / voiced.length);
+    }
+
+    // The level is set from the loudest peak. That makes a recording much louder than the original voices,
+    // because its peaks stand out less, so maxLevel (if given) also limits the average level.
+    function processSound(x, maxLevel = Infinity) {
       const y = filter(filter(x, highpass(TUNING.highpass)), peaking(TUNING.dip));
       const loudest = peak(y);
       if (loudest < 1e-4) throw new Error('There is no sound in this.');
       const ceiling = fromDb(TUNING.ceilingDb);
-      return limit(y, ceiling / loudest * fromDb(TUNING.driveDb), ceiling, TUNING.attack, TUNING.release);
+      const gain = Math.min(ceiling / loudest * fromDb(TUNING.driveDb), maxLevel / voiceLevel(y));
+      return limit(y, gain, ceiling, TUNING.attack, TUNING.release);
     }
 
     function makeWav(x, rate = RATE) {
@@ -233,8 +259,8 @@
       return bytes;
     }
 
-    // file: a File or Blob in any format the browser can decode.
-    async function makeClip(file) {
+    // Returns mono samples at RATE. file: a File or Blob in any format the browser can decode.
+    async function decode(file) {
       // Decoding with a 16 kHz context also resamples to 16 kHz.
       const context = new OfflineAudioContext(1, 1, RATE);
       let audio;
@@ -247,12 +273,18 @@
       for (let c = 0; c < audio.numberOfChannels; c++) {
         audio.getChannelData(c).forEach((v, i) => { mono[i] += v / audio.numberOfChannels; });
       }
-      const wav = makeWav(processSound(mono));
+      return mono;
+    }
+
+    function finishClip(mono, maxLevel) {
+      const wav = makeWav(processSound(mono, maxLevel));
       if (wav.length > MAX_CLIP_BYTES) {
         throw new Error(`Too long: ${seconds(wav)} seconds. The limit is ${((MAX_CLIP_BYTES - 44) / 2 / RATE).toFixed(1)}.`);
       }
       return wav;
     }
+
+    const makeClip = async (file) => finishClip(await decode(file));
 
     const seconds = (wav) => ((wav.length - 44) / 2 / RATE).toFixed(1);
 
@@ -307,6 +339,59 @@
         speechWorker.postMessage({ text, voice });
       });
       return new Blob([makeWav(audio, rate)], { type: 'audio/wav' });
+    }
+
+    // ---- Recording ----
+
+    // Cuts the quiet off both ends, and any click from the mouse or keyboard there: only sound lasting
+    // 100 ms or more counts as the voice.
+    function trim(x) {
+      const FRAME = RATE / 50;  // 20 ms
+      const level = [];  // RMS of each frame
+      for (let at = 0; at + FRAME <= x.length; at += FRAME) {
+        let sum = 0;
+        for (let k = at; k < at + FRAME; k++) sum += x[k] * x[k];
+        level.push(Math.sqrt(sum / FRAME));
+      }
+      const sorted = [...level].sort((a, b) => a - b);
+      const loud = sorted[Math.floor(sorted.length * 0.95)] ?? 0;
+      const quiet = sorted[Math.floor(sorted.length * 0.1)] ?? 0;
+      // 26 dB below the voice, or 6 dB above the background if that is higher.
+      const threshold = Math.max(loud * 0.05, Math.min(quiet * 2, loud * 0.3));
+      let first = -1, last = -1;
+      for (let n = 0, run = 0; n < level.length; n++) {
+        run = level[n] > threshold ? run + 1 : 0;
+        if (run >= 5) {
+          if (first < 0) first = n - 4;
+          last = n;
+        }
+      }
+      if (first < 0 || loud < 3e-4) throw new Error('No voice was heard. Check the microphone and try again.');
+      // Keep 100 ms before and 200 ms after, for soft sounds at the start and end of words.
+      return x.slice(Math.max(0, (first - 5) * FRAME), (last + 11) * FRAME);
+    }
+
+    // Starts recording. Returns { stop(), finished }, where finished gives the recording as a Blob.
+    async function startRecording(quieten) {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        // Automatic gain would change the level during the recording.
+        audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: quieten },
+      });
+      const release = () => stream.getTracks().forEach((track) => track.stop());  // turns the microphone off
+      try {
+        const recorder = new MediaRecorder(stream, { audioBitsPerSecond: 128000 });
+        const parts = [];
+        recorder.ondataavailable = ({ data }) => parts.push(data);
+        const finished = new Promise((resolve, reject) => {
+          recorder.onstop = () => { release(); resolve(new Blob(parts, { type: recorder.mimeType })); };
+          recorder.onerror = ({ error }) => { release(); reject(error); };
+        });
+        recorder.start();
+        return { stop() { if (recorder.state !== 'inactive') recorder.stop(); }, finished };
+      } catch (error) {
+        release();
+        throw error;
+      }
     }
 
     // ---- Bluetooth: UUIDs, message types and START layout must match Xiao S3/src/bluetooth.cpp and Xiao C6/src/bluetooth.cpp ----
@@ -399,15 +484,18 @@
     // ---- Page ----
 
     const $ = (id) => document.getElementById(id);
-    let source = 'original';  // the chosen source: 'original', 'speech' or 'file'
+    let source = 'original';  // the chosen source: 'original', 'speech', 'file' or 'recording'
     // For each source, its processed WAV file (ready to send) and the message about it. All are kept
     // when another source is chosen.
     const clips = {
       file: { wav: null, message: '' },
       speech: { wav: null, message: '' },
       original: { wav: null, message: '' },
+      recording: { wav: null, message: '' },
     };
     let speaking = false;
+    let recording = false;  // from the click on Record until the clip is ready
+    let recorder = null;    // from startRecording(), while the microphone is on
     let connecting = false;
 
     function setClip(name, message, wav = null) {
@@ -427,9 +515,13 @@
       document.body.classList.toggle('connected', !!bird);
       $('connect').textContent = bird ? 'Disconnect' : 'Connect';
       $('connect').disabled = !navigator.bluetooth || connecting || !!transfer;
-      $('sources').disabled = $('file').disabled = $('original').disabled = !!transfer;
+      $('sources').disabled = !!transfer || recording;
+      $('file').disabled = $('original').disabled = !!transfer;
       $('text').disabled = $('voice').disabled = !!transfer || speaking;
       $('speak').disabled = !!transfer || speaking || !$('text').value.trim();
+      $('record').textContent = recorder ? 'Stop' : 'Record';
+      $('record').disabled = !!transfer || (recording && !recorder);
+      $('quieten').disabled = !!transfer || recording;
       $('send').disabled = !bird || !clips[source].wav || !!transfer;
     }
 
@@ -483,8 +575,7 @@
     function showSource() {
       source = document.querySelector('input[name=source]:checked').value;
       for (const name in clips) $('source-' + name).hidden = source !== name;
-      $('preview').pause();
-      $('original-preview').pause();
+      document.querySelectorAll('audio').forEach((audio) => audio.pause());
       $('clip').textContent = clips[source].message;
       updateButtons();
     }
@@ -559,6 +650,51 @@
         speaking = false;
         setClip('speech', `Couldn't make the speech: ${error.message}`);
       }
+    });
+
+    const MAX_RECORDING_SECONDS = 21;  // just under what MAX_CLIP_BYTES holds
+
+    $('record').addEventListener('click', async () => {
+      if (recorder) { recorder.stop(); return; }
+      const preview = $('recording-preview');
+      recording = true;
+      clearResult();
+      preview.pause();
+      preview.hidden = true;
+      setClip('recording', 'Waiting for the microphone…');
+      let ticker = 0;
+      try {
+        recorder = await startRecording($('quieten').checked);
+        setClip('recording', `Recording. Speak now. It stops by itself after ${MAX_RECORDING_SECONDS} seconds.`);
+        const started = performance.now();
+        ticker = setInterval(() => {
+          const elapsed = (performance.now() - started) / 1000;
+          $('elapsed').textContent = `${Math.floor(elapsed)} s`;
+          if (elapsed >= MAX_RECORDING_SECONDS) recorder?.stop();
+        }, 200);
+        const blob = await recorder.finished;
+        clearInterval(ticker);
+        recorder = null;
+        setClip('recording', 'Processing…');
+        const voice = trim(await decode(blob));
+        const wav = finishClip(voice, fromDb(TUNING.recordingDb));
+        // The preview is before processing, which is tuned for the bird's speaker, but at a similar level.
+        const gain = fromDb(TUNING.ceilingDb) / peak(voice);
+        URL.revokeObjectURL(preview.src);
+        preview.src = URL.createObjectURL(new Blob([makeWav(voice.map((v) => v * gain))], { type: 'audio/wav' }));
+        preview.hidden = false;
+        recording = false;
+        setClip('recording', readyMessage(wav), wav);
+      } catch (error) {
+        recorder = null;
+        recording = false;
+        setClip('recording', {
+          NotAllowedError: 'The microphone is blocked. Allow it for this page in the browser\'s settings, and for the browser in the computer\'s settings.',
+          NotFoundError: 'No microphone was found.',
+        }[error.name] ?? error.message);
+      }
+      clearInterval(ticker);
+      $('elapsed').textContent = '';
     });
 
     $('send').addEventListener('click', async () => {
