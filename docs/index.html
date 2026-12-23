@@ -19,7 +19,7 @@
     }
     body {
       font: 1.0625rem/1.5 system-ui, sans-serif; color: var(--ink); background: var(--sky);
-      max-width: 30rem; margin: 0 auto; padding: 2rem 1.25rem 3rem;
+      max-width: 36rem; margin: 0 auto; padding: 2rem 1.25rem 3rem;
     }
     /* The bird stands on the line under the heading, and is grey until it's connected. */
     header { display: flex; align-items: flex-end; justify-content: space-between; border-bottom: 3px solid var(--ink); }
@@ -30,22 +30,41 @@
     p { margin: 0.6rem 0 0; }
     p[role=status] { color: var(--muted); overflow-wrap: anywhere; }
     label { font-weight: 600; }
-    button, input, ::file-selector-button { font: inherit; }
+    button, input, select, textarea, ::file-selector-button { font: inherit; }
     button, ::file-selector-button {
       padding: 0.6rem 1.25rem; border: 2px solid var(--blue); border-radius: 2rem; cursor: pointer;
       color: var(--blue); background: transparent;
     }
     ::file-selector-button { margin-right: 0.9rem; }
     input[type=file] { max-width: 100%; color: var(--muted); }
+    fieldset { border: 0; margin: 0; padding: 0; }
+    legend { font-weight: 600; padding: 0; }
+    .choice { display: flex; gap: 0.6rem; align-items: center; margin: 0.6rem 0 0; font-weight: 400; cursor: pointer; }
+    .choice input { width: 1.15rem; height: 1.15rem; margin: 0; flex: none; accent-color: var(--blue); }
+    .source { margin-top: 1.5rem; }
+    textarea, select {
+      box-sizing: border-box; padding: 0.6rem 0.75rem; border: 2px solid var(--line); border-radius: 0.75rem;
+      color: var(--ink); background: transparent;
+    }
+    textarea { display: block; width: 100%; margin: 0.6rem 0 1.25rem; resize: vertical; }
+    /* The browser's own arrow sits too close to the edge and can't be moved, so this draws one: two
+       triangles, side by side. */
+    select {
+      appearance: none; margin-left: 0.5rem; padding-right: 2.5rem;
+      background: linear-gradient(45deg, transparent 50%, currentColor 50%) right 1.3rem center / 0.4rem 0.4rem no-repeat,
+                  linear-gradient(-45deg, transparent 50%, currentColor 50%) right 0.9rem center / 0.4rem 0.4rem no-repeat;
+    }
+    option, optgroup { color: var(--ink); background: var(--sky); }
+    audio { display: block; width: 100%; margin: 1rem 0 0; }
+    [hidden] { display: none; }
     #send, body:not(.connected) #connect { color: var(--on-blue); background: var(--blue); font-weight: 600; }
     button:hover:enabled, input:enabled::file-selector-button:hover { box-shadow: 0 0 0 3px var(--line); }
-    :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 2rem; }
-    button:disabled, input:disabled::file-selector-button { opacity: 0.45; cursor: not-allowed; }
+    :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+    button:disabled, textarea:disabled, select:disabled, input:disabled::file-selector-button { opacity: 0.45; cursor: not-allowed; }
     progress {
       appearance: none; display: block; width: 100%; height: 0.75rem; margin: 1.25rem 0 0;
       border: 0; border-radius: 1rem; overflow: hidden; background: var(--line);
     }
-    progress[hidden] { display: none; }
     progress::-webkit-progress-bar { background: var(--line); }
     progress::-webkit-progress-value { background: var(--yellow); }
     @media (prefers-reduced-motion: reduce) { header svg { transition: none; } }
@@ -73,8 +92,56 @@
   </section>
 
   <section>
-    <label for="file">Sound for the bird (an MP3, for example)</label>
-    <p><input id="file" type="file" accept="audio/*"></p>
+    <fieldset id="sources">
+      <legend>Where should the bird's sound come from?</legend>
+      <label class="choice"><input type="radio" name="source" value="original" checked> Original</label>
+      <label class="choice"><input type="radio" name="source" value="speech"> Words you type, spoken by a computer voice</label>
+      <label class="choice"><input type="radio" name="source" value="file"> A sound file</label>
+    </fieldset>
+
+    <div id="source-file" class="source" hidden>
+      <label for="file">Sound file (an MP3, for example)</label>
+      <p><input id="file" type="file" accept="audio/*"></p>
+    </div>
+
+    <div id="source-speech" class="source" hidden>
+      <label for="text">What should the bird say?</label>
+      <textarea id="text" rows="3" maxlength="300"></textarea>
+      <label for="voice">Voice</label>
+      <select id="voice">
+        <optgroup label="Women">
+          <option value="bf_emma">Emma</option>
+          <option value="bf_isabella">Isabella</option>
+          <option value="bf_alice">Alice</option>
+          <option value="bf_lily">Lily</option>
+        </optgroup>
+        <optgroup label="Men">
+          <option value="bm_george">George</option>
+          <option value="bm_fable">Fable</option>
+          <option value="bm_lewis">Lewis</option>
+          <option value="bm_daniel">Daniel</option>
+        </optgroup>
+      </select>
+      <p><button id="speak">Make the speech</button></p>
+      <p>The first time, this downloads about 100 MB. After that the browser normally keeps it.</p>
+      <audio id="preview" controls controlslist="nodownload noplaybackrate" hidden></audio>
+    </div>
+
+    <div id="source-original" class="source">
+      <label for="original">Voice</label>
+      <select id="original" autocomplete="off">
+        <option value="">Choose…</option>
+        <option value="ellen">Ellen</option>
+        <option value="jim">Jim</option>
+        <option value="john">John</option>
+        <option value="lizzie">Lizzie</option>
+        <option value="nishma">Nishma</option>
+        <option value="ruby">Ruby</option>
+        <option value="steve">Steve</option>
+      </select>
+      <audio id="original-preview" controls controlslist="nodownload noplaybackrate" hidden></audio>
+    </div>
+
     <p id="clip" role="status"></p>
   </section>
 
@@ -88,6 +155,7 @@
     // ---- Sound processing: the same as 'dip480' in tools/make_clips.py, for the 28 mm speaker ----
 
     const RATE = 16000;  // the bird plays 16 kHz mono 16-bit WAV files
+    const MAX_CLIP_BYTES = 700000;  // must match bluetooth.cpp
     const TUNING = {
       highpass: { freq: 300, q: 0.707 },
       dip: { freq: 480, q: 1.4055, gainDb: -8 },  // Q 1.4055 = 1 octave wide
@@ -146,25 +214,26 @@
     function processSound(x) {
       const y = filter(filter(x, highpass(TUNING.highpass)), peaking(TUNING.dip));
       const loudest = peak(y);
-      if (loudest < 1e-4) throw new Error('This file is silent.');
+      if (loudest < 1e-4) throw new Error('There is no sound in this.');
       const ceiling = fromDb(TUNING.ceilingDb);
       return limit(y, ceiling / loudest * fromDb(TUNING.driveDb), ceiling, TUNING.attack, TUNING.release);
     }
 
-    function makeWav(x) {
+    function makeWav(x, rate = RATE) {
       const bytes = new Uint8Array(44 + 2 * x.length);
       const view = new DataView(bytes.buffer);
       const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
       text(0, 'RIFF'); view.setUint32(4, bytes.length - 8, true); text(8, 'WAVE');
       text(12, 'fmt '); view.setUint32(16, 16, true);
       view.setUint16(20, 1, true); view.setUint16(22, 1, true);  // PCM, mono
-      view.setUint32(24, RATE, true); view.setUint32(28, 2 * RATE, true);
+      view.setUint32(24, rate, true); view.setUint32(28, 2 * rate, true);
       view.setUint16(32, 2, true); view.setUint16(34, 16, true);
       text(36, 'data'); view.setUint32(40, 2 * x.length, true);
       x.forEach((v, i) => view.setInt16(44 + 2 * i, Math.max(-32768, Math.min(32767, Math.round(v * 32768))), true));
       return bytes;
     }
 
+    // file: a File or Blob in any format the browser can decode.
     async function makeClip(file) {
       // Decoding with a 16 kHz context also resamples to 16 kHz.
       const context = new OfflineAudioContext(1, 1, RATE);
@@ -178,7 +247,66 @@
       for (let c = 0; c < audio.numberOfChannels; c++) {
         audio.getChannelData(c).forEach((v, i) => { mono[i] += v / audio.numberOfChannels; });
       }
-      return makeWav(processSound(mono));
+      const wav = makeWav(processSound(mono));
+      if (wav.length > MAX_CLIP_BYTES) {
+        throw new Error(`Too long: ${seconds(wav)} seconds. The limit is ${((MAX_CLIP_BYTES - 44) / 2 / RATE).toFixed(1)}.`);
+      }
+      return wav;
+    }
+
+    const seconds = (wav) => ((wav.length - 44) / 2 / RATE).toFixed(1);
+
+    // ---- Speech: Kokoro runs in this browser, so there is no account, key or speech server ----
+
+    // It runs in a worker, because making speech would freeze the page for several seconds. The library
+    // comes from jsDelivr, and the model and voices from Hugging Face; the browser caches them.
+    const SPEECH_WORKER = `
+      const LIBRARY = 'https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/dist/kokoro.web.js';
+      const MODEL = 'onnx-community/Kokoro-82M-v1.0-ONNX';
+      let loading = null;
+
+      async function load() {
+        const { KokoroTTS } = await import(LIBRARY);
+        return KokoroTTS.from_pretrained(MODEL, {
+          dtype: 'q8',
+          device: 'wasm',
+          progress_callback: (p) => {
+            if (p.status === 'progress' && p.file.endsWith('.onnx') && p.total) postMessage({ loaded: p.loaded / p.total });
+          },
+        });
+      }
+
+      onmessage = async ({ data: { text, voice } }) => {
+        try {
+          loading ??= load();
+          const tts = await loading.catch((error) => { loading = null; throw error; });
+          postMessage({ loaded: 1 });
+          const { audio, sampling_rate: rate } = await tts.generate(text, { voice });
+          postMessage({ audio, rate }, [audio.buffer]);
+        } catch (error) {
+          postMessage({ error: error.message || String(error) });
+        }
+      };
+    `;
+
+    let speechWorker = null;
+
+    // Returns the speech as a WAV Blob. onLoading is called with the fraction of the model loaded.
+    async function makeSpeech(text, voice, onLoading) {
+      speechWorker ??= new Worker(URL.createObjectURL(new Blob([SPEECH_WORKER], { type: 'text/javascript' })), { type: 'module' });
+      const { audio, rate } = await new Promise((resolve, reject) => {
+        speechWorker.onmessage = ({ data }) => {
+          if (data.error) reject(new Error(data.error));
+          else if (data.audio) resolve(data);
+          else onLoading(data.loaded);
+        };
+        speechWorker.onerror = (event) => {
+          speechWorker = null;  // start afresh next time
+          reject(new Error(event.message || 'the speech worker stopped'));
+        };
+        speechWorker.postMessage({ text, voice });
+      });
+      return new Blob([makeWav(audio, rate)], { type: 'audio/wav' });
     }
 
     // ---- Bluetooth: UUIDs, message types and START layout must match Xiao S3/src/bluetooth.cpp and Xiao C6/src/bluetooth.cpp ----
@@ -271,15 +399,38 @@
     // ---- Page ----
 
     const $ = (id) => document.getElementById(id);
-    let clip = null;  // the processed WAV file, ready to send
+    let source = 'original';  // the chosen source: 'original', 'speech' or 'file'
+    // For each source, its processed WAV file (ready to send) and the message about it. All are kept
+    // when another source is chosen.
+    const clips = {
+      file: { wav: null, message: '' },
+      speech: { wav: null, message: '' },
+      original: { wav: null, message: '' },
+    };
+    let speaking = false;
     let connecting = false;
+
+    function setClip(name, message, wav = null) {
+      clips[name] = { wav, message };
+      $('clip').textContent = clips[source].message;
+      updateButtons();
+    }
+
+    const readyMessage = (wav) => `Ready to send: ${seconds(wav)} seconds, ${(wav.length / 1000).toFixed(0)} kB.`;
+
+    function clearResult() {
+      $('result').textContent = '';
+      $('progress').hidden = true;
+    }
 
     function updateButtons() {
       document.body.classList.toggle('connected', !!bird);
       $('connect').textContent = bird ? 'Disconnect' : 'Connect';
       $('connect').disabled = !navigator.bluetooth || connecting || !!transfer;
-      $('file').disabled = !!transfer;
-      $('send').disabled = !bird || !clip || !!transfer;
+      $('sources').disabled = $('file').disabled = $('original').disabled = !!transfer;
+      $('text').disabled = $('voice').disabled = !!transfer || speaking;
+      $('speak').disabled = !!transfer || speaking || !$('text').value.trim();
+      $('send').disabled = !bird || !clips[source].wav || !!transfer;
     }
 
     function onDisconnected() {
@@ -329,27 +480,89 @@
       else connect();
     });
 
+    function showSource() {
+      source = document.querySelector('input[name=source]:checked').value;
+      for (const name in clips) $('source-' + name).hidden = source !== name;
+      $('preview').pause();
+      $('original-preview').pause();
+      $('clip').textContent = clips[source].message;
+      updateButtons();
+    }
+
+    $('sources').addEventListener('change', () => {
+      clearResult();
+      showSource();
+    });
+
     $('file').addEventListener('change', async () => {
       const file = $('file').files[0];
-      clip = null;
-      $('result').textContent = '';
-      $('progress').hidden = true;
-      updateButtons();
-      if (!file) { $('clip').textContent = ''; return; }
-      $('clip').textContent = 'Processing…';
+      clearResult();
+      setClip('file', file ? 'Processing…' : '');
+      if (!file) return;
       try {
-        const made = await makeClip(file);
+        const wav = await makeClip(file);
         if (file !== $('file').files[0]) return;  // another file was chosen meanwhile
-        clip = made;
-        $('clip').textContent = `Ready to send: ${((clip.length - 44) / 2 / RATE).toFixed(1)} seconds, ${(clip.length / 1000).toFixed(0)} kB.`;
+        setClip('file', readyMessage(wav), wav);
       } catch (error) {
-        if (file !== $('file').files[0]) return;
-        $('clip').textContent = error.message;
+        if (file === $('file').files[0]) setClip('file', error.message);
       }
-      updateButtons();
+    });
+
+    // The original voices are MP3s in docs/voices, copied from Voice.
+    $('original').addEventListener('change', async () => {
+      const name = $('original').value;
+      const url = `voices/${name}.mp3`;
+      clearResult();
+      $('original-preview').pause();
+      $('original-preview').hidden = true;
+      setClip('original', name ? 'Loading…' : '');
+      if (!name) return;
+      try {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`error ${response.status}`);
+        const mp3 = await response.blob();
+        const wav = await makeClip(mp3);
+        if (name !== $('original').value) return;  // another voice was chosen meanwhile
+        $('original-preview').src = url;  // before processing: that is tuned for the bird's speaker
+        $('original-preview').hidden = false;
+        setClip('original', readyMessage(wav), wav);
+      } catch (error) {
+        if (name === $('original').value) setClip('original', `Couldn't load this voice: ${error.message}`);
+      }
+    });
+
+    // Speech already made no longer matches once the words or voice change.
+    function clearSpeech() {
+      clearResult();
+      $('preview').hidden = true;
+      $('preview').pause();
+      setClip('speech', '');
+    }
+    $('text').addEventListener('input', clearSpeech);
+    $('voice').addEventListener('change', clearSpeech);
+
+    $('speak').addEventListener('click', async () => {
+      speaking = true;
+      clearSpeech();
+      setClip('speech', 'Loading the voice…');
+      try {
+        const speech = await makeSpeech($('text').value.trim(), $('voice').value, (loaded) => {
+          setClip('speech', loaded < 1 ? `Loading the voice… ${Math.floor(loaded * 100)}%` : 'Making the speech…');
+        });
+        const wav = await makeClip(speech);
+        URL.revokeObjectURL($('preview').src);
+        $('preview').src = URL.createObjectURL(speech);  // before processing: that is tuned for the bird's speaker
+        $('preview').hidden = false;
+        speaking = false;
+        setClip('speech', readyMessage(wav), wav);
+      } catch (error) {
+        speaking = false;
+        setClip('speech', `Couldn't make the speech: ${error.message}`);
+      }
     });
 
     $('send').addEventListener('click', async () => {
+      const clip = clips[source].wav;
       const started = performance.now();
       $('progress').value = 0;
       $('progress').hidden = false;
@@ -358,8 +571,8 @@
       updateButtons();
       try {
         await sending;
-        const seconds = (performance.now() - started) / 1000;
-        $('result').textContent = `Sent in ${seconds.toFixed(1)} seconds (${(clip.length / 1000 / seconds).toFixed(0)} kB/s). Touch the bird to hear it.`;
+        const taken = (performance.now() - started) / 1000;
+        $('result').textContent = `Sent in ${taken.toFixed(1)} seconds (${(clip.length / 1000 / taken).toFixed(0)} kB/s). Touch the bird to hear it.`;
       } catch (error) {
         $('progress').hidden = true;
         $('result').textContent = error.message;
@@ -367,9 +580,10 @@
       updateButtons();
     });
 
+    showSource();  // the browser may have restored an earlier choice after a reload
+
     // navigator.bluetooth only exists in browsers with Web Bluetooth, on https:// or localhost pages.
     if (!navigator.bluetooth) {
-      updateButtons();
       $('link').textContent = 'Web Bluetooth is not available here. Use Chrome or Edge on a Mac, Windows PC or Android phone.';
     }
   </script>
